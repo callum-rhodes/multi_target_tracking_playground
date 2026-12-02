@@ -329,6 +329,7 @@ static void drawScene(App& app) {
     for (auto& b : app.blips) {
       const double age = snap.time - b.t;
       if (age > app.measLife) continue;
+      if (app.viewingNode >= 0 && b.sensor != (uint32_t)app.viewingNode) continue;
       const int a = (int)(255 * (1.0 - age / app.measLife));
       ImU32 col = kSensorCol[b.sensor % 4];
       if (app.debugClutter && b.clutter) col = IM_COL32(170, 170, 170, 255);

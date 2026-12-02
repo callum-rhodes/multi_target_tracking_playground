@@ -73,6 +73,7 @@ Testing/
 docs/html
 docs/latex
 src/**/archive/
+downloads/
 
 # Profiler output files
 *.gmon
