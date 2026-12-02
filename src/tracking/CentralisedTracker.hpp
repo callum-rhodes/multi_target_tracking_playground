@@ -1,6 +1,6 @@
 #pragma once
 #include <vector>
-#include "tracking/ExtendedKalmanFilter.hpp"
+#include "tracking/Estimator.hpp"
 #include "tracking/IFusion.hpp"
 #include "tracking/TrackerParams.hpp"
 
@@ -53,7 +53,7 @@ class CentralisedTracker : public IFusion {
  private:
   struct Internal {
     Track trackInfo;
-    EKF kf;
+    Estimator kf;  // EKF or sliding-window factor graph, per TrackerParams::estimator
     uint64_t sensors_used = 0;  // bit k set = sensor k already updated this track in the current scan
   };
 

@@ -5,7 +5,7 @@ fusion: decentralised            # or: centralised  (the GUI checkbox can still 
 comms: {enabled: true, latency_s: 0.1, drop_prob: 0.05, period_s: 0.5, range_m: 750.0}
 
 tracker:
-  q_accel: 80.0
+  q_accel: 1.6
   gate_chi2: 11.34
   confirm_hits: 10
   delete_misses: 10

@@ -151,7 +151,7 @@ std::vector<Measurement> CentralisedTracker::associatePriors(const std::vector<S
 
 void CentralisedTracker::promote(trackPrior& c, const EKF& aged, const Measurement& m, const Sensor& s) {
   Internal n;
-  n.kf = aged;
+  n.kf = Estimator(params_, aged.x, aged.P);
   // The neighbour's estimate contains none of THIS node's measurements (priors are never
   // broadcast), so a plain Kalman update with our independent measurement is statistically valid.
   n.kf.update(m, s);
@@ -176,17 +176,18 @@ void CentralisedTracker::spawnTentatives(const std::vector<Sensor>& sensors, con
     if (twin) continue;
 
     Internal n;
+    n.kf = Estimator(params_);
     n.trackInfo.id = next_id_++;
     n.trackInfo.tracker_id = t_id_;
-    n.kf.P.setZero();
+    n.kf.P().setZero();
 
     // Initialize the new track's state and covariance
     const Vec3 z_world = s.model().Meas2World(ms[j].pose.position, ms[j].pose.orientation, ms[j].z);
-    n.kf.x.head<3>() = z_world;
+    n.kf.x().head<3>() = z_world;
 
     const Mat3 J = s.model().Meas2WorldJacobian(ms[j].pose.position, ms[j].pose.orientation, ms[j].z);
-    n.kf.P.topLeftCorner<3, 3>() = J * ms[j].R * J.transpose();
-    n.kf.P.bottomRightCorner<3, 3>() = Mat3::Identity() * params_.init_vel_sigma * params_.init_vel_sigma;
+    n.kf.P().topLeftCorner<3, 3>() = J * ms[j].R * J.transpose();
+    n.kf.P().bottomRightCorner<3, 3>() = Mat3::Identity() * params_.init_vel_sigma * params_.init_vel_sigma;
 
     n.trackInfo.hits = 1;
     n.sensors_used = sensorBit(ms[j]);  // born from this scan: not a miss
@@ -212,8 +213,8 @@ void CentralisedTracker::endScan() {
   for (size_t i = 0; i < pool_.size(); ++i)
     for (size_t k = i + 1; k < pool_.size(); ++k) {
       if (drop[i] || drop[k]) continue;
-      const bool close = (pool_[i].kf.x.head<3>() - pool_[k].kf.x.head<3>()).norm() < 40.0 &&
-                         (pool_[i].kf.x.tail<3>() - pool_[k].kf.x.tail<3>()).norm() < 25.0;
+      const bool close = (pool_[i].kf.x().head<3>() - pool_[k].kf.x().head<3>()).norm() < 40.0 &&
+                         (pool_[i].kf.x().tail<3>() - pool_[k].kf.x().tail<3>()).norm() < 25.0;
       if (!close) continue;
       (pool_[i].trackInfo.hits >= pool_[k].trackInfo.hits ? drop[k] : drop[i]) = 1;
     }
@@ -229,7 +230,15 @@ void CentralisedTracker::endScan() {
 std::vector<Track> CentralisedTracker::tracks() const {
   std::vector<Track> out;
   for (const auto& tr : pool_) {
-    Track t = tr.trackInfo; t.x = tr.kf.x; t.P = tr.kf.P;
+    Track t = tr.trackInfo; t.x = tr.kf.x(); t.P = tr.kf.P();
+    if (const auto* g = tr.kf.graph()) {
+      uint32_t k = 0;
+      for (const auto& node : g->window()) {
+        t.window_pos.push_back(node.x.head<3>());
+        for (const auto& f : node.meas) t.window_meas.push_back({k, f.world});
+        ++k;
+      }
+    }
     out.push_back(t);
   }
   return out;

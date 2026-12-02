@@ -60,6 +60,7 @@ struct App {
   std::string scenarioPath = kDefaultScenarioPath;   // set even on failure, so Ctrl+R retries after you fix the file
   int seed = (int)scenario.sim.seed;                 // still after `scenario`: initialised in declaration order
   bool decentralised = scenario.decentralised;
+  EstimatorKind estimator = scenario.tracker.estimator;
   bool showComms = true; // show comm links by default
   Simulation sim = buildSimulation(scenario);
   Viewport vp;
@@ -78,6 +79,7 @@ struct App {
 
   bool showGrid = true, showFov = true, showTruth = true, showMeas = true, showTracks = true,
        showTentative = false, showCov = true, showTrails = true, debugClutter = false;
+  bool showGraph = true;
   float measLife = 3.0f;
 
   std::unordered_map<uint32_t, std::deque<Vec3>> truthTrail;
@@ -90,6 +92,7 @@ struct App {
     ScenarioConfig sc = scenario;               // the file is the template; the UI's seed / architecture override it
     sc.sim.seed = (uint64_t)seed;
     sc.decentralised = decentralised;
+    sc.tracker.estimator = estimator;
     sim = buildSimulation(sc);
     truthTrail.clear(); trackTrail.clear(); blips.clear(); errHist.clear();
     acc = 0;
@@ -103,6 +106,7 @@ struct App {
       scenario = std::move(sc);
       scenarioPath = path;
       seed = (int)scenario.sim.seed;
+      estimator = scenario.tracker.estimator;
       decentralised = scenario.decentralised;
       followTruth = -1;                         // target / node selections may not exist in the new scenario
       viewingNode = -1;
@@ -359,6 +363,27 @@ static void drawScene(App& app) {
       dl->AddText(ImVec2(p.x + r + 3, p.y + 2), col, buf);
     }
   }
+  // Factor-graph window: node chain (motion factors) + measurement factors
+  if (app.showGraph && !app.decentralised &&
+      app.sim.trackerParams().estimator == EstimatorKind::FactorGraph) {
+    const ImU32 col = IM_COL32(90, 220, 255, 255);
+    for (const auto& t : snap.tracks) {
+      if (t.window_pos.empty()) continue;
+      if (t.status == TrackStatus::Unconfirmed && !app.showTentative) continue;
+      std::vector<ImVec2> nodes;
+      for (const Vec3& w : t.window_pos) nodes.push_back(scr(vp, w));
+      for (const auto& [k, w] : t.window_meas) {
+        if (k >= nodes.size()) continue;
+        const ImVec2 q = scr(vp, w);
+        dl->AddLine(nodes[k], q, withAlpha(col, 70), 1.0f);
+        dl->AddCircleFilled(q, 1.5f, withAlpha(col, 140));
+      }
+      for (size_t i = 1; i < nodes.size(); ++i)
+        dl->AddLine(nodes[i - 1], nodes[i], withAlpha(col, 200), 1.5f);
+      for (size_t i = 0; i < nodes.size(); ++i)
+        dl->AddCircleFilled(nodes[i], i + 1 == nodes.size() ? 3.5f : 2.5f, col);
+    }
+  }
   // Fusion links (decentralised only)
   // Draw links between fused tracks and their sources.
   if (app.decentralised){
@@ -588,10 +613,30 @@ static void drawControls(App& app) {
   }
 
   if (ImGui::CollapsingHeader("Fusion architecture", ImGuiTreeNodeFlags_DefaultOpen)) {
-    if (ImGui::Checkbox("decentralised (nodes exchange tracks)", &app.decentralised)) app.reset();
+    if (ImGui::Checkbox("decentralised (nodes exchange tracks)", &app.decentralised)) {
+      app.viewingNode = -1; app.reset();
+    }
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Resets the sim with the same seed, so truth and measurements are\n"
                         "identical in both modes: compare the error plot like-for-like.");
+
+    if (!app.decentralised) {
+      ImGui::SeparatorText("Estimator");
+      int est = (int)app.estimator;
+      const char* estNames[] = {"EKF", "Sliding-window factor graph"};
+      if (ImGui::Combo("estimator", &est, estNames, 2)) { app.estimator = (EstimatorKind)est; app.reset(); }
+      if (app.estimator == EstimatorKind::FactorGraph) {
+        TrackerParams& fp = app.sim.trackerParams();
+        ImGui::SliderInt("window (scans)", &fp.fg_window, 1, 50);
+        int k = (int)fp.fg_kernel;
+        const char* kernNames[] = {"None", "Huber", "Cauchy", "Geman-McClure", "Tukey"};
+        if (ImGui::Combo("robust kernel", &k, kernNames, 5)) fp.fg_kernel = (RobustKernel)k;
+        double lo = 0.5, hi = 10.0;
+        ImGui::SliderScalar("kernel threshold (sigma)", ImGuiDataType_Double, &fp.fg_kernel_param, &lo, &hi, "%.2f");
+        ImGui::SliderInt("GN iterations", &fp.fg_iterations, 1, 10);
+        ImGui::Checkbox("show factor graph", &app.showGraph);
+      }
+    }
 
     if (app.decentralised) {
       ImGui::SeparatorText("Comms network");
@@ -680,7 +725,7 @@ static void drawControls(App& app) {
     auto sliderD = [](const char* label, double* v, double lo, double hi, const char* fmt, ImGuiSliderFlags fl = 0) {
       return ImGui::SliderScalar(label, ImGuiDataType_Double, v, &lo, &hi, fmt, fl);
     };
-    sliderD("process noise q_accel", &p.q_accel, 0.1, 1000.0, "%.2f", kLog);
+    sliderD("process noise q_accel (PSD)", &p.q_accel, 0.01, 100.0, "%.2f", kLog);
     sliderD("gate chi2 (3 dof)", &p.gate_chi2, 1.0, 40.0, "%.2f");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("3 dof: 95%% = 7.81, 99%% = 11.34, 99.9%% = 16.27");
@@ -690,7 +735,7 @@ static void drawControls(App& app) {
     sliderD("init velocity sigma (m/s)", &p.init_vel_sigma, 1.0, 500.0, "%.1f", kLog);
     ImGui::SliderInt("prior confirm hits (decentralised only)", &p.prior_confirm_hits, 1, 50);
     ImGui::SliderInt("prior reset misses (decentralised only)", &p.prior_reset_misses, 1, 50);
-    if (ImGui::Button("Defaults")) p = TrackerParams{};
+    if (ImGui::Button("Defaults")) { p = TrackerParams{}; p.estimator = app.estimator; }
   }
   ImGui::PopItemWidth();
   ImGui::End();

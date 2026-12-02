@@ -160,7 +160,7 @@ name: "My scenario"
 sim: {dt: 0.02, seed: 1}
 fusion: decentralised            # or: centralised (the GUI checkbox can override)
 comms: {enabled: true, latency_s: 0.1, drop_prob: 0.05, period_s: 0.5, range_m: 7500}
-tracker: {q_accel: 80, gate_chi2: 11.34, confirm_hits: 25}
+tracker: {q_accel: 1.6, gate_chi2: 11.34, confirm_hits: 25}
 
 sensors:   # ids are assigned from list order: S0, S1, ...
   - {type: range_az_el, position: [-3000, -2000, 30], yaw_deg: 34.4,
@@ -178,7 +178,7 @@ targets:
 | `sim` | `dt` (0.1 s), `seed` (1) |
 | `fusion` | `centralised` (default) or `decentralised` |
 | `comms` | `enabled` (true), `latency_s` (0.1), `drop_prob` (0.05), `period_s` (0.5), `range_m` (10000) |
-| `tracker` | `q_accel` (80), `gate_chi2` (11.34), `confirm_hits` (10), `delete_misses` (10), `delete_misses_tentative` (2), `init_vel_sigma` (100), `stale_after_s` (3), `track_gate_chi2` (16.81), `prior_confirm_hits` (5), `prior_reset_misses` (5) |
+| `tracker` | `q_accel` (1.6), `gate_chi2` (11.34), `confirm_hits` (10), `delete_misses` (10), `delete_misses_tentative` (2), `init_vel_sigma` (100), `stale_after_s` (3), `track_gate_chi2` (16.81), `prior_confirm_hits` (5), `prior_reset_misses` (5) |
 | `sensors[]` | `type` and `position` and `sigma` are **required**. Optional: `enabled` (true), `yaw_deg`/`pitch_deg`/`roll_deg` (0), `fov_half_angle_deg` (about 28.6), `min_range` (1), `max_range` (10000), `update_rate_hz` (5), `bias` (0), `p_detect` (0.9), `clutter_rate` (5 per scan) |
 | `targets[]` | `id` and `position` required. Optional: `velocity` (0), `birth_time` (0), `death_time` (never), `trajectory` (`constant_velocity`, or `coordinated_turn` with `turn_rate_deg_s`) |
 
@@ -210,11 +210,11 @@ The EKF uses `H = dh/dx`, where the position block is the model's Jacobian rotat
 
 ### Estimation
 
-Constant-velocity prediction with a discrete white-noise-acceleration process model:
+Constant-velocity prediction with a continuous white-noise-acceleration (CWNA) process model, where `q` is a noise PSD in m^2/s^5:
 
 $$
 F = \begin{bmatrix} I & \Delta t\, I \\ 0 & I \end{bmatrix}, \qquad
-Q = q \begin{bmatrix} \tfrac{\Delta t^4}{4} I & \tfrac{\Delta t^3}{2} I \\ \tfrac{\Delta t^3}{2} I & \Delta t^2 I \end{bmatrix}
+Q = q \begin{bmatrix} \tfrac{\Delta t^3}{3} I & \tfrac{\Delta t^2}{2} I \\ \tfrac{\Delta t^2}{2} I & \Delta t\, I \end{bmatrix}
 $$
 
 Gating uses the squared Mahalanobis distance of the innovation, `d^2 = y^T S^-1 y` with `S = H P H^T + R`, compared against a chi-squared threshold (3 degrees of freedom; 99% = 11.34).

@@ -43,13 +43,13 @@ Vec3 innovation(const Vec6& state, const Measurement& m, const Sensor& sensor) {
 void EKF::predict(double dt, double q) {
   Mat6 F = Mat6::Identity();
   F.topRightCorner<3, 3>() = Mat3::Identity() * dt;
-  // Discrete white-noise acceleration model
+  // Continuous white-noise acceleration (CWNA); q is a PSD in m^2/s^5
   Mat6 Q = Mat6::Zero();
-  const double dt2 = dt * dt, dt3 = dt2 * dt, dt4 = dt3 * dt;
-  Q.topLeftCorner<3, 3>() = Mat3::Identity() * (dt4 / 4.0 * q);
-  Q.topRightCorner<3, 3>() = Mat3::Identity() * (dt3 / 2.0 * q);
-  Q.bottomLeftCorner<3, 3>() = Mat3::Identity() * (dt3 / 2.0 * q);
-  Q.bottomRightCorner<3, 3>() = Mat3::Identity() * (dt2 * q);
+  const double dt2 = dt * dt, dt3 = dt2 * dt;
+  Q.topLeftCorner<3, 3>() = Mat3::Identity() * (dt3 / 3.0 * q);
+  Q.topRightCorner<3, 3>() = Mat3::Identity() * (dt2 / 2.0 * q);
+  Q.bottomLeftCorner<3, 3>() = Mat3::Identity() * (dt2 / 2.0 * q);
+  Q.bottomRightCorner<3, 3>() = Mat3::Identity() * (dt * q);
   x = F * x;
   P = F * P * F.transpose() + Q;
 }

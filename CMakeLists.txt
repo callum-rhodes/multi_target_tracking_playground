@@ -44,6 +44,7 @@ add_library(sfsim_core
   src/sensors/Sensor.cpp
   src/sensors/MeasurementModel.cpp
   src/tracking/ExtendedKalmanFilter.cpp
+  src/tracking/FactorGraphEstimator.cpp
   src/tracking/CentralisedTracker.cpp
   src/tracking/Decentralised.cpp
   src/sim/Simulation.cpp

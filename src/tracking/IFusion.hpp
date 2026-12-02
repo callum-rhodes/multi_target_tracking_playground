@@ -1,5 +1,6 @@
 #pragma once
 #include <vector>
+#include <utility>
 #include "sensors/Measurement.hpp"
 #include "sensors/Sensor.hpp"
 
@@ -25,6 +26,9 @@ struct Track {
   int hits = 0, misses = 0;
   TrackStatus status = TrackStatus::Unconfirmed;
   std::vector<TrackFusionRef> fused_from;  // which tracks were fused to make this one
+  // Factor-graph estimator only (empty otherwise), for the GUI overlay:
+  std::vector<Vec3> window_pos;                         // node positions, oldest first
+  std::vector<std::pair<uint32_t, Vec3>> window_meas;   // (node index, measurement in world frame)
 };
 
 // Track information for a prior track that is not locally fused but may inform the local tracker for new spawn candidates.

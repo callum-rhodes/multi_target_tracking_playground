@@ -2,10 +2,13 @@
  
 namespace sfsim {
  
+enum class EstimatorKind { EKF, FactorGraph };
+enum class RobustKernel { None, Huber, Cauchy, GemanMcClure, Tukey };
+ 
 // Tunable tracker settings. Owned by Simulation (like the sensor configs) and edited live from the GUI;
 // trackers hold a reference and read the current values on every step.
 struct TrackerParams {
-  double q_accel = 80.0;          // process noise intensity
+  double q_accel = 1.6;          // process noise PSD (m^2/s^5, CWNA); 80 per 0.02 s step in the old DWNA units
   double gate_chi2 = 11.34;      // chi-square 99% for 3 dof
   int confirm_hits = 10;        // number of hits to confirm a tentative track
   int delete_misses = 10;     // number of misses to delete a confirmed track
@@ -17,6 +20,12 @@ struct TrackerParams {
   // Candidates (a neighbour's confirmed track used as a cue for this node's own sensor)
   int prior_confirm_hits = 5;  // consecutive own-sensor hits before a candidate is promoted to a confirmed track
   int prior_reset_misses = 5;  // this many consecutive misses reset the hit counter (the candidate is NOT deleted)
+  // Estimator (centralised only; decentralised always uses the EKF)
+  EstimatorKind estimator = EstimatorKind::EKF;
+  int fg_window = 10;                          // sliding window length, in scans
+  RobustKernel fg_kernel = RobustKernel::Huber;
+  double fg_kernel_param = 3.0;                // kernel threshold on the Mahalanobis residual
+  int fg_iterations = 3;                       // Gauss-Newton iterations per update
 };
  
 }  // namespace sfsim
