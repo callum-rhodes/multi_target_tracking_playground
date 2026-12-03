@@ -18,6 +18,12 @@ struct TrackFusionRef {            // identifies one track in the system
   uint32_t id = 0;      // that node's local track id
 };
 
+struct windowMeas{
+  uint32_t node_id = 0;  // which node's window this measurement came from
+  Vec3 worldPos;         // the measurement in world coordinates (for the GUI)
+  bool robust = false;    // whether the factor has been robustified
+};
+
 struct Track {
   uint32_t tracker_id = 0; // TrackerId of the tracker that created this track (for decentralised fusion)
   uint32_t id = 0;
@@ -28,7 +34,7 @@ struct Track {
   std::vector<TrackFusionRef> fused_from;  // which tracks were fused to make this one
   // Factor-graph estimator only (empty otherwise), for the GUI overlay:
   std::vector<Vec3> window_pos;                         // node positions, oldest first
-  std::vector<std::pair<uint32_t, Vec3>> window_meas;   // (node index, measurement in world frame)
+  std::vector<windowMeas> window_meas;   // (node index, measurement in world frame)
 };
 
 // Track information for a prior track that is not locally fused but may inform the local tracker for new spawn candidates.

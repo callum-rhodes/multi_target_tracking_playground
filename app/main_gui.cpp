@@ -367,16 +367,17 @@ static void drawScene(App& app) {
   if (app.showGraph && !app.decentralised &&
       app.sim.trackerParams().estimator == EstimatorKind::FactorGraph) {
     const ImU32 col = IM_COL32(90, 220, 255, 255);
+    const ImU32 colRobust = IM_COL32(255, 100, 100, 255);
     for (const auto& t : snap.tracks) {
       if (t.window_pos.empty()) continue;
       if (t.status == TrackStatus::Unconfirmed && !app.showTentative) continue;
       std::vector<ImVec2> nodes;
       for (const Vec3& w : t.window_pos) nodes.push_back(scr(vp, w));
-      for (const auto& [k, w] : t.window_meas) {
-        if (k >= nodes.size()) continue;
-        const ImVec2 q = scr(vp, w);
-        dl->AddLine(nodes[k], q, withAlpha(col, 70), 1.0f);
-        dl->AddCircleFilled(q, 1.5f, withAlpha(col, 140));
+      for (const windowMeas& wm : t.window_meas) {
+        if (wm.node_id >= nodes.size()) continue;
+        const ImVec2 q = scr(vp, wm.worldPos);
+        dl->AddLine(nodes[wm.node_id], q, withAlpha(wm.robust ? colRobust : col, 70), 1.0f);
+        dl->AddCircleFilled(q, 2.0f, withAlpha(wm.robust ? colRobust : col, 140));
       }
       for (size_t i = 1; i < nodes.size(); ++i)
         dl->AddLine(nodes[i - 1], nodes[i], withAlpha(col, 200), 1.5f);

@@ -33,10 +33,13 @@ M information(const M& A) {
 using Mat36 = Eigen::Matrix<double, 3, 6>;
 using Mat63 = Eigen::Matrix<double, 6, 3>;
 
+inline Mat6 sym(const Mat6& A) { return 0.5 * (A + A.transpose()); }
+
 }  // namespace
 
 // ---------------------------------------------------------------- EKF-like interface
 void FactorGraphEstimator::predict(double dt, double q) {
+  finalizeScan();  // settle the previous scan's window solve before propagating from it
   if (dt <= 0.0) return;
   psd_ = q;        // q_accel is a true PSD, so it applies unchanged over any interval (incl. scan-level factors)
   Mat6 F, Q;
@@ -52,6 +55,12 @@ double FactorGraphEstimator::gateDistance(const Measurement& m, const Sensor& se
   return e.gateDistance(m, sensor);
 }
 
+void FactorGraphEstimator::finalizeScan() {
+  if (!dirty_) return;
+  solve();
+  dirty_ = false;
+}
+
 void FactorGraphEstimator::update(const Measurement& m, const Sensor& sensor) {
   if (nodes_.empty()) {
     // First evidence: the tracker-initialised (x, P) becomes the prior on node 0.
@@ -62,23 +71,55 @@ void FactorGraphEstimator::update(const Measurement& m, const Sensor& sensor) {
     prior_x_ = x;
     prior_L_ = information(P);
     prior_eta_.setZero();
+    marg_valid_ = false;
   } else if (m.time > nodes_.back().t + 1e-9) {
     // First update of a new scan: commit a node, linked by a motion factor.
     Node n;
     n.t = m.time;
-    n.x = x;
     Mat6 Q;
     motionModel(m.time - nodes_.back().t, psd_, n.F_in, Q);
+    if (dirty_) {   // previous scan not solved yet (finalizeScan not called, no predict in between)
+      solve();
+      dirty_ = false;
+      x = n.F_in * x;
+      P = n.F_in * P * n.F_in.transpose() + Q;
+    }
+    n.x = x;
     n.W_in = information(Q);
+    n.FtW = n.F_in.transpose() * n.W_in;
+    n.FtWF = n.FtW * n.F_in;
     nodes_.push_back(std::move(n));
     const size_t N = static_cast<size_t>(std::max(1, tp_->fg_window));
     while (nodes_.size() > N) marginaliseOldest();
   }
 
   const MeasurementModel& model = sensor.model();
-  nodes_.back().meas.push_back(MeasFactor{m, model, information(m.R),
-                                          model.Meas2World(m.pose.position, m.pose.orientation, m.z)});
-  solve();
+  Node& back = nodes_.back();
+  back.meas.push_back(MeasFactor{m, model, information(m.R),
+                                 model.Meas2World(m.pose.position, m.pose.orientation, m.z)});
+  back.cache_valid = false;
+  cheapUpdate(m, sensor);
+  dirty_ = true;
+}
+
+// Last-node-only update: the past is held fixed, so this is an EKF update of (x, P) with the
+// measurement noise inflated by the robust-kernel weight. The window solve refines it later.
+void FactorGraphEstimator::cheapUpdate(const Measurement& m, const Sensor& sensor) {
+  MeasFactor& f = nodes_.back().meas.back();
+  const Vec3 r = f.model.Residual(f.m.z, f.model.World2Meas(f.m.pose.position, f.m.pose.orientation,
+                                                            Vec3(x.head<3>())));
+  const double w = kernelWeight(std::sqrt(std::max(0.0, r.dot(f.Rinv * r))));
+  if (w > 1e-9) {
+    EKF e;
+    e.x = x;
+    e.P = P;
+    Measurement mw = m;
+    mw.R = m.R / w;
+    e.update(mw, sensor);
+    x = e.x;
+    P = e.P;
+  }
+  nodes_.back().x = x;   // warm start for the window solve
 }
 
 // ---------------------------------------------------------------- factors
@@ -95,70 +136,121 @@ double FactorGraphEstimator::kernelWeight(double s) const {
   return 1.0;
 }
 
-void FactorGraphEstimator::addPrior(MatrixXd& H, VectorXd& b) const {
-  H.block<6, 6>(0, 0) += prior_L_;
-  b.segment<6>(0) += prior_eta_ - prior_L_ * (nodes_.front().x - prior_x_);
-}
-
-// Measurement factors, robustified by IRLS: weight is recomputed at every linearisation.
-void FactorGraphEstimator::addMeas(MatrixXd& H, VectorXd& b, const Node& n, int i) const {
-  for (const MeasFactor& f : n.meas) {
-    const Vec3 pos = n.x.head<3>();
+// Measurement factors, robustified by IRLS: the weight is fixed at each (re)linearisation.
+// Rebuilt only when the node gained a measurement or its estimate moved past the threshold.
+void FactorGraphEstimator::refreshCache(Node& n) const {
+  if (n.cache_valid) {
+    const Eigen::VectorXd& thr = tp_->fg_relin_threshold;
+    bool moved = false;
+    for (int i = 0; i < 6 && !moved; ++i) {
+      const double lim = i < thr.size() ? thr(i) : 0.0;
+      moved = std::abs(n.x(i) - n.x_lin(i)) > lim;
+    }
+    if (!moved) return;
+  }
+  Mat6 H = Mat6::Zero();
+  Vec6 b = Vec6::Zero();
+  const Vec3 pos = n.x.head<3>();
+  for (MeasFactor& f : n.meas) {
     const Vec3 r = f.model.Residual(f.m.z, f.model.World2Meas(f.m.pose.position, f.m.pose.orientation, pos));
     Mat36 Hm = Mat36::Zero();
     Hm.leftCols<3>() = f.model.World2MeasJacobian(f.m.pose.position, f.m.pose.orientation, pos);
     const double w = kernelWeight(std::sqrt(std::max(0.0, r.dot(f.Rinv * r))));
+    f.robust = w < f.robust_thresh; // classed as robustified if weight significantly reduced (distance is large)
     const Mat63 HtW = w * Hm.transpose() * f.Rinv;
-    H.block<6, 6>(6 * i, 6 * i) += HtW * Hm;
-    b.segment<6>(6 * i) += HtW * r;
+    H += HtW * Hm;
+    b += HtW * r;
   }
+  n.Hm = H;
+  n.bm = b;
+  n.x_lin = n.x;
+  n.cache_valid = true;
 }
 
-// Motion factor r = x_c - F x_a (quadratic, no kernel). Blocks i (a) and i+1 (c).
-void FactorGraphEstimator::addMotion(MatrixXd& H, VectorXd& b, const Node& a, const Node& c, int i) const {
-  const Mat6& F = c.F_in;
-  const Mat6& W = c.W_in;
-  const Vec6 r = c.x - F * a.x;
-  const Mat6 FtW = F.transpose() * W;
-  H.block<6, 6>(6 * i, 6 * i) += FtW * F;
-  H.block<6, 6>(6 * i, 6 * (i + 1)) -= FtW;
-  H.block<6, 6>(6 * (i + 1), 6 * i) -= FtW.transpose();
-  H.block<6, 6>(6 * (i + 1), 6 * (i + 1)) += W;
-  b.segment<6>(6 * i) += FtW * r;
-  b.segment<6>(6 * (i + 1)) -= W * r;
-}
-
-void FactorGraphEstimator::build(MatrixXd& H, VectorXd& b) const {
-  H.setZero();
-  b.setZero();
-  addPrior(H, b);
-  for (size_t k = 0; k < nodes_.size(); ++k) {
-    addMeas(H, b, nodes_[k], static_cast<int>(k));
-    if (k > 0) addMotion(H, b, nodes_[k - 1], nodes_[k], static_cast<int>(k) - 1);
+// Block-tridiagonal normal equations H d = b. Diagonal blocks D_[k], upper blocks U_[k] = H(k, k+1).
+// Prior, motion Hessians (FtW, FtWF, W_in) and measurement blocks (cached) are reused as stored;
+// only the residual-dependent gradient terms are recomputed.
+void FactorGraphEstimator::assemble() {
+  const size_t K = nodes_.size();
+  D_.resize(K);
+  U_.resize(K - 1);
+  b_.resize(K);
+  for (size_t k = 0; k < K; ++k) {
+    Node& n = nodes_[k];
+    refreshCache(n);
+    D_[k] = n.Hm;
+    b_[k] = n.bm - n.Hm * (n.x - n.x_lin);
+  }
+  D_[0] += prior_L_;
+  b_[0] += prior_eta_ - prior_L_ * (nodes_[0].x - prior_x_);
+  for (size_t k = 1; k < K; ++k) {
+    const Node& a = nodes_[k - 1];
+    const Node& c = nodes_[k];
+    const Vec6 r = c.x - c.F_in * a.x;
+    D_[k - 1] += c.FtWF;
+    U_[k - 1] = -c.FtW;
+    D_[k] += c.W_in;
+    b_[k - 1] += c.FtW * r;
+    b_[k] -= c.W_in * r;
   }
 }
 
 // ---------------------------------------------------------------- solve / marginalise
+// Gauss-Newton on the whole window. Each iteration is a block-tridiagonal LDLT sweep, O(K 6^3).
+// The sweep also yields (a) P: the last node's final pivot is its marginal information, and
+// (b) the Schur complement of node 0 onto node 1 (kept for marginaliseOldest()).
 void FactorGraphEstimator::solve() {
-  const int K = static_cast<int>(nodes_.size());
-  const int n = 6 * K;
-  MatrixXd H(n, n);
-  VectorXd b(n);
+  const size_t K = nodes_.size();
+  Dp_.resize(K);
+  bp_.resize(K);
+  G_.resize(K);
+  g_.resize(K);
+  d_.resize(K);
+  ldl_.resize(K);
 
   const int iters = std::max(1, tp_->fg_iterations);
-  for (int it = 0; it < iters; ++it) {          // Gauss-Newton, warm-started from the current nodes
-    build(H, b);
-    const VectorXd d = H.ldlt().solve(b);
-    for (int k = 0; k < K; ++k) nodes_[k].x += d.segment<6>(6 * k);
-    if (d.lpNorm<Eigen::Infinity>() < 1e-8) break;
+  for (int it = 0; it < iters; ++it) {          // warm-started from the current nodes
+    assemble();
+
+    for (size_t k = 0; k < K; ++k) {            // forward elimination
+      Mat6 Dk = D_[k];
+      Vec6 bk = b_[k];
+      if (k > 0) {
+        Dk -= U_[k - 1].transpose() * G_[k - 1];
+        bk -= U_[k - 1].transpose() * g_[k - 1];
+      }
+      Dp_[k] = sym(Dk);
+      bp_[k] = bk;
+      ldl_[k].compute(Dp_[k]);
+      if (k + 1 < K) {
+        G_[k] = ldl_[k].solve(U_[k]);
+        g_[k] = ldl_[k].solve(bk);
+      }
+      if (k == 0) {                             // eliminating node 0 == the marginalisation Schur complement
+        marg_valid_ = K >= 2;
+        if (marg_valid_) {
+          const Node& c = nodes_[1];
+          const Vec6 r = c.x - c.F_in * nodes_[0].x;
+          marg_L_ = sym(c.W_in - U_[0].transpose() * G_[0]);
+          marg_eta_ = -c.W_in * r - U_[0].transpose() * g_[0];
+          marg_x1_ = c.x;                       // linearisation point of marg_eta_
+        }
+      }
+    }
+
+    d_[K - 1] = ldl_[K - 1].solve(bp_[K - 1]);  // back substitution
+    for (size_t k = K - 1; k-- > 0;) d_[k] = g_[k] - G_[k] * d_[k + 1];
+
+    double step = 0.0;
+    for (size_t k = 0; k < K; ++k) {
+      nodes_[k].x += d_[k];
+      step = std::max(step, d_[k].cwiseAbs().maxCoeff());
+    }
+    if (step < tp_->fg_tol) break;
   }
 
-  build(H, b);                                   // Hessian at the final linearisation point
-  MatrixXd E = MatrixXd::Zero(n, 6);
-  E.bottomRows<6>().setIdentity();
-  const MatrixXd X = H.ldlt().solve(E);          // last 6 columns of H^-1
-  const Mat6 S = X.bottomRows<6>();
-  P = 0.5 * (S + S.transpose());
+  // P comes from the last sweep (linearisation point of the final iteration): no extra build/solve.
+  P = sym(ldl_[K - 1].solve(Mat6::Identity()));
   x = nodes_.back().x;
 }
 
@@ -166,24 +258,31 @@ void FactorGraphEstimator::solve() {
 // its measurement factors and the motion factor to node 1. All of them are then dropped and
 // the result replaces the prior on node 1, so nothing is counted twice.
 void FactorGraphEstimator::marginaliseOldest() {
-  MatrixXd H = MatrixXd::Zero(12, 12);
-  VectorXd b = VectorXd::Zero(12);
-  addPrior(H, b);
-  addMeas(H, b, nodes_[0], 0);
-  addMotion(H, b, nodes_[0], nodes_[1], 0);
-
-  const Mat6 Haa = H.block<6, 6>(0, 0), Hac = H.block<6, 6>(0, 6);
-  const Mat6 Hca = H.block<6, 6>(6, 0), Hcc = H.block<6, 6>(6, 6);
-  const Vec6 ba = b.segment<6>(0), bc = b.segment<6>(6);
-
-  const Eigen::LDLT<Mat6> ldl(Haa);
-  const Mat6 L = Hcc - Hca * ldl.solve(Hac);
-  const Vec6 eta = bc - Hca * ldl.solve(ba);
-
-  prior_x_ = nodes_[1].x;                        // prior is expressed at node 1's current estimate
-  prior_L_ = 0.5 * (L + L.transpose());
+  Mat6 L;
+  Vec6 eta, x1;
+  if (marg_valid_) {                  // reuse the last solve's elimination of node 0
+    L = marg_L_;
+    eta = marg_eta_;
+    x1 = marg_x1_;
+  } else {                            // no usable sweep (e.g. window of 1): same maths from cached blocks
+    Node& a = nodes_[0];
+    const Node& c = nodes_[1];
+    refreshCache(a);
+    const Mat6 Haa = prior_L_ + a.Hm + c.FtWF;
+    const Mat6 Hac = -c.FtW;
+    const Vec6 r = c.x - c.F_in * a.x;
+    const Vec6 ba = prior_eta_ - prior_L_ * (a.x - prior_x_) + a.bm - a.Hm * (a.x - a.x_lin) + c.FtW * r;
+    const Vec6 bc = -c.W_in * r;
+    const Eigen::LDLT<Mat6> ldl(Haa);
+    L = c.W_in - Hac.transpose() * ldl.solve(Hac);
+    eta = bc - Hac.transpose() * ldl.solve(ba);
+    x1 = c.x;
+  }
+  prior_x_ = x1;                      // prior is expressed at the point its gradient was evaluated
+  prior_L_ = sym(L);
   prior_eta_ = eta;
   nodes_.pop_front();
+  marg_valid_ = false;                // the stored sweep referred to the old front node
 }
 
 }  // namespace sfsim

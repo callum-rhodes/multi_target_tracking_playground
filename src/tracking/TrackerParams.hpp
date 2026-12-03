@@ -1,4 +1,5 @@
 #pragma once
+#include <Eigen/Dense>
  
 namespace sfsim {
  
@@ -25,7 +26,11 @@ struct TrackerParams {
   int fg_window = 10;                          // sliding window length, in scans
   RobustKernel fg_kernel = RobustKernel::Huber;
   double fg_kernel_param = 3.0;                // kernel threshold on the Mahalanobis residual
-  int fg_iterations = 3;                       // Gauss-Newton iterations per update
+  int fg_iterations = 3;                       // Max Gauss-Newton iterations per window solve (fixed count, early exit on fg_tol)
+  double fg_tol = 1e-4;                        // early-exit: max |state increment| over the window (m, m/s)
+  // Per-state-component relinearisation threshold (size = state dim). A node's cached measurement
+  // linearisation is reused until its estimate moves further than this in any component; 0 = always relinearise.
+  Eigen::VectorXd fg_relin_threshold = Eigen::VectorXd::Constant(6, 0.1);
 };
  
 }  // namespace sfsim

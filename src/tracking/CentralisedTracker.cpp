@@ -235,7 +235,10 @@ std::vector<Track> CentralisedTracker::tracks() const {
       uint32_t k = 0;
       for (const auto& node : g->window()) {
         t.window_pos.push_back(node.x.head<3>());
-        for (const auto& f : node.meas) t.window_meas.push_back({k, f.world});
+        for (const auto& f : node.meas) {
+          auto wm = windowMeas{.node_id = k, .worldPos = f.world, .robust = f.robust};
+          t.window_meas.push_back(wm);
+        }
         ++k;
       }
     }
