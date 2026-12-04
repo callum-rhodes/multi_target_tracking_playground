@@ -132,7 +132,7 @@ struct App {
       liveTruth.insert(id);
     }
     for (auto& tr : s.tracks) {
-      if (tr.status == TrackStatus::Unconfirmed) continue;
+      if (tr.status == TrackStatus::Unconfirmed || tr.status == TrackStatus::Received) continue;
       const TrackKey key = trackKey(tr.tracker_id, tr.id);
       auto& q = trackTrail[key]; q.push_back(tr.x.head<3>());
       if (q.size() > kTrail) q.pop_front();
@@ -154,7 +154,7 @@ struct App {
       double best = kAssocGate;
       bool found = false;
       for (auto& tr : s.tracks) {
-        if (tr.status == TrackStatus::Unconfirmed) continue;
+        if (tr.status == TrackStatus::Unconfirmed || tr.status == TrackStatus::Received) continue;
         if (viewingNode >= 0 && tr.tracker_id != (uint32_t)viewingNode) continue;
         const double d = (tr.x.head<3>() - st.pos).norm();
         if (d < best) { best = d; found = true; }
@@ -293,6 +293,35 @@ static void drawScaleBar(ImDrawList* dl, const Viewport& vp, float x_right, floa
   dl->AddText(ImVec2(x_right - sz.x, y_bar - kTick - sz.y - 2.0f), col, buf);
 }
 
+// Fused factor-graph window of one track: node chain, own measurement factors, and the received priors
+// attached to it (green dashed link to the prior's mean). A node carrying a prior gets a green ring.
+static void drawFusedGraph(ImDrawList* dl, const Viewport& vp, const Track& t) {
+  const ImU32 col = IM_COL32(90, 220, 255, 255);
+  const ImU32 colRobust = IM_COL32(255, 100, 100, 255);
+  const ImU32 colPrior = IM_COL32(110, 230, 130, 255);
+  std::vector<ImVec2> nodes;
+  for (const Vec3& w : t.fused_pos) nodes.push_back(scr(vp, w));
+  for (const windowMeas& wm : t.fused_meas) {
+    if (wm.node_id >= nodes.size()) continue;
+    const ImVec2 q = scr(vp, wm.worldPos);
+    dl->AddLine(nodes[wm.node_id], q, withAlpha(wm.robust ? colRobust : col, 70), 1.0f);
+    dl->AddCircleFilled(q, 2.0f, withAlpha(wm.robust ? colRobust : col, 140));
+  }
+  for (const windowPrior& wp : t.fused_priors) {
+    if (wp.node_id >= nodes.size()) continue;
+    const ImVec2 q = scr(vp, wp.pos);
+    drawDashedLine(dl, nodes[wp.node_id], q, withAlpha(colPrior, 170), 1.0f, 3.0f, 3.0f);
+    dl->AddCircleFilled(q, 3.0f, withAlpha(colPrior, 220));
+    dl->AddCircle(nodes[wp.node_id], 5.0f, withAlpha(colPrior, 220), 12, 1.2f);
+    char tag[32];
+    std::snprintf(tag, sizeof tag, "R%u.%u", wp.origin_node, wp.origin_id);
+    dl->AddText(ImVec2(q.x + 5.0f, q.y - 6.0f), withAlpha(colPrior, 230), tag);
+  }
+  for (size_t i = 1; i < nodes.size(); ++i) dl->AddLine(nodes[i - 1], nodes[i], withAlpha(col, 200), 1.5f);
+  for (size_t i = 0; i < nodes.size(); ++i)
+    dl->AddCircleFilled(nodes[i], i + 1 == nodes.size() ? 3.5f : 2.5f, col);
+}
+
 static void drawScene(App& app) {
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
   const Viewport& vp = app.vp;
@@ -348,6 +377,19 @@ static void drawScene(App& app) {
     for (auto& t : snap.tracks) {
       if (app.viewingNode >= 0 && t.tracker_id != (uint32_t)app.viewingNode) continue;
       if (t.status == TrackStatus::Unconfirmed && !app.showTentative) continue;
+      if (t.status == TrackStatus::Received) {   // a neighbour's posterior, not one of this node's tracks
+        if (app.viewingNode < 0) continue;       // only in a single-node view, otherwise every node repeats it
+        const ImU32 gcol = IM_COL32(110, 220, 130, 200);
+        const ImVec2 gp = scr(vp, t.x.head<3>());
+        const float gr = (float)Viewport::altitudeToRadius(t.x.z(), 7.0) + 3.0f;
+        dl->AddCircle(gp, gr, gcol, 24, 1.0f);
+        if (app.showCov) drawCovariance(dl, vp, t, withAlpha(gcol, 110));
+        if (!t.fused_from.empty()) {
+          std::snprintf(buf, sizeof buf, "R%u.%u", t.fused_from[0].t_id, t.fused_from[0].id);
+          dl->AddText(ImVec2(gp.x + gr + 3, gp.y + 2), gcol, buf);
+        }
+        continue;
+      }
       ImU32 col = IM_COL32(150, 150, 150, 200); // default = unconfirmed
       switch (t.status) {
         case TrackStatus::Confirmed: col = IM_COL32(255, 200, 60, 255); break;
@@ -429,21 +471,36 @@ static void drawScene(App& app) {
         // Fused versions of this node's tracks, keyed so we can link local -> fused.
         std::unordered_map<TrackKey, const Track*> fusedByKey;
         for (const auto& t : snap.tracks)
-          if (t.status == TrackStatus::Fused && t.tracker_id == (uint32_t)app.viewingNode)
+          if ((t.status == TrackStatus::Fused || t.status == TrackStatus::Confirmed) &&
+              t.tracker_id == (uint32_t)app.viewingNode)
             fusedByKey[trackKey(t.tracker_id, t.id)] = &t;
+
+        // Factor graph: the full FUSED window of each of this node's tracks (own factors + received priors).
+        if (app.showGraph && app.sim.trackerParams().estimator == EstimatorKind::FactorGraph)
+          for (const auto& t : snap.tracks)
+            if (t.tracker_id == (uint32_t)app.viewingNode && !t.fused_pos.empty() &&
+                (t.status == TrackStatus::Fused || t.status == TrackStatus::Confirmed))
+              drawFusedGraph(dl, vp, t);
 
         for (const auto& t : snap.unfusedTracks) {
           if (t.tracker_id != (uint32_t)app.viewingNode) continue;
-          const ImVec2 p = scr(vp, t.x.head<3>());
-          const float r = (float)Viewport::altitudeToRadius(t.x.z(), 7.0) + 3.0f;
+          // Factor graph: draw the posterior being SENT (newest own node), not the coasted state.
+          const bool sent = app.sim.trackerParams().estimator == EstimatorKind::FactorGraph && t.has_tx;
+          Track tx = t;
+          if (sent) { tx.x = t.tx_x; tx.P = t.tx_P; }
+          const ImVec2 p = scr(vp, tx.x.head<3>());
+          const float r = (float)Viewport::altitudeToRadius(tx.x.z(), 7.0) + 3.0f;
           dl->AddRect(ImVec2(p.x - r, p.y - r), ImVec2(p.x + r, p.y + r), col, 0.0f, 0, 1.5f);
-          if (app.showCov) drawCovariance(dl, vp, t, withAlpha(col, 120));
+          if (app.showCov) drawCovariance(dl, vp, tx, withAlpha(col, 120));
 
-          // Dashed line to the fused estimate: its length is how far fusion moved the track.
-          if (auto it = fusedByKey.find(trackKey(t.tracker_id, t.id)); it != fusedByKey.end())
-            drawDashedLine(dl, p, scr(vp, it->second->x.head<3>()), withAlpha(col, 200));
+          // Dashed line to the fused estimate (factor graph: its newest node): its length is how far fusion moved the track.
+          if (auto it = fusedByKey.find(trackKey(t.tracker_id, t.id)); it != fusedByKey.end()) {
+            const Track& ft = *it->second;
+            const ImVec2 q = ft.fused_pos.empty() ? scr(vp, ft.x.head<3>()) : scr(vp, ft.fused_pos.back());
+            drawDashedLine(dl, p, q, withAlpha(col, 200));
+          }
 
-          std::snprintf(buf, sizeof buf, "L#%u_%u", t.tracker_id, t.id);
+          std::snprintf(buf, sizeof buf, "%s#%u_%u", sent ? "TX" : "L", t.tracker_id, t.id);
           dl->AddText(ImVec2(p.x - r, p.y + r + 2), col, buf);
         }
       }
@@ -765,7 +822,11 @@ static void drawTelemetry(App& app) {
       for (auto& [id, st] : snap.truth) err = std::min(err, (st.pos - pos).norm());
       ImGui::TableNextRow();
       ImGui::TableNextColumn(); ImGui::Text("#%u", t.tracker_id);
-      ImGui::TableNextColumn(); ImGui::Text("#%u", t.id);
+      ImGui::TableNextColumn();
+      if (t.status == TrackStatus::Received && !t.fused_from.empty())
+        ImGui::Text("R%u.%u", t.fused_from[0].t_id, t.fused_from[0].id);   // a received posterior, not a local track
+      else
+        ImGui::Text("#%u", t.id);
       ImGui::TableNextColumn(); ImGui::Text("%.0f", pos.x());
       ImGui::TableNextColumn(); ImGui::Text("%.0f", pos.y());
       ImGui::TableNextColumn(); ImGui::Text("%.0f", pos.z());

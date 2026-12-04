@@ -206,6 +206,9 @@ std::vector<Track> CentralisedTracker::fusedView(const std::vector<trackPrior>& 
         t.P = e.P;
         t.status = TrackStatus::Fused;
       }
+      for (const Vec3& w : tr.fwin.node_pos) t.fused_pos.push_back(w);
+      for (const auto& m : tr.fwin.meas) t.fused_meas.push_back({m.node, m.world, m.robust});
+      for (const auto& p : tr.fwin.priors) t.fused_priors.push_back({p.node, p.pos, p.origin_node, p.origin_id});
       out.push_back(std::move(t));
       continue;
     }
@@ -223,13 +226,27 @@ std::vector<Track> CentralisedTracker::fusedView(const std::vector<trackPrior>& 
 void CentralisedTracker::refreshFused(const std::vector<trackPrior>& priors) {
   if (!scanned_) return;   // between scans the cached solve is just propagated (gate / fusedView)
   for (auto& tr : pool_) {
+    tr.has_fused = false;
+    tr.has_tx = false;
+    if (tr.trackInfo.status != TrackStatus::Confirmed) continue;
     const FactorGraphEstimator* g = tr.kf.graph();
-    if (!g) continue;
+    if (!g) {   // EKF: the shared posterior is just the current estimate
+      tr.tx_t = last_t_;
+      tr.tx_x = tr.kf.x();
+      tr.tx_P = tr.kf.P();
+      tr.has_tx = true;
+      continue;
+    }
+    Mat6 L;
+    tr.kf.exportPosterior(last_t_, tr.tx_t, tr.tx_x, L);   // newest own node + final pivot
+    tr.tx_P = info::invSym(L);
+    tr.has_tx = true;
     std::vector<FactorGraphEstimator::PriorFactor> pf;
-    if (tr.trackInfo.status == TrackStatus::Confirmed)
-      for (const auto& p : priors)
-        if (p.claimed_by == tr.trackInfo.id) pf.push_back({p.stamp, p.x, p.L});
-    tr.has_fused = !pf.empty() && g->fuse(pf, last_t_, tr.fx, tr.fP);
+    for (const auto& p : priors)
+      if (p.claimed_by == tr.trackInfo.id) pf.push_back({p.stamp, p.x, p.L, p.source.t_id, p.source.id});
+    FactorGraphEstimator::FusedWindow win;
+    tr.has_fused = !pf.empty() && g->fuse(pf, last_t_, tr.fx, tr.fP, &win);
+    tr.fwin = tr.has_fused ? std::move(win) : g->snapshotWindow();
     tr.ft = last_t_;
   }
 }
@@ -402,6 +419,7 @@ std::vector<Track> CentralisedTracker::tracks() const {
   std::vector<Track> out;
   for (const auto& tr : pool_) {
     Track t = tr.trackInfo; t.x = tr.kf.x(); t.P = tr.kf.P();
+    if (tr.has_tx) { t.has_tx = true; t.tx_t = tr.tx_t; t.tx_x = tr.tx_x; t.tx_P = tr.tx_P; }
     if (const auto* g = tr.kf.graph()) {
       uint32_t k = 0;
       for (const auto& node : g->window()) {

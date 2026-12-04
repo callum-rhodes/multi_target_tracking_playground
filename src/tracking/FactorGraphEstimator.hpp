@@ -34,6 +34,14 @@ class FactorGraphEstimator {
     double t = 0;
     Vec6 x = Vec6::Zero();
     Mat6 L = Mat6::Zero();
+    uint32_t origin_node = 0, origin_id = 0;   // (GUI tag) which neighbour track this prior came from
+  };
+  struct FusedWindow {                      // a window as plain data (GUI overlay)
+    struct Meas { uint32_t node = 0; Vec3 world = Vec3::Zero(); bool robust = false; };
+    struct Prior { uint32_t node = 0; Vec3 pos = Vec3::Zero(); uint32_t origin_node = 0, origin_id = 0; };
+    std::vector<Vec3> node_pos;
+    std::vector<Meas> meas;
+    std::vector<Prior> priors;
   };
   struct Node {
     double t = 0;
@@ -67,7 +75,9 @@ class FactorGraphEstimator {
   bool exportPosterior(double& t, Vec6& x, Mat6& L);
   // Fused view: solve a COPY of the window with the priors inserted at their stamps, then predict to `now`.
   // This graph is untouched. False if no prior could be inserted (e.g. all older than the window front).
-  bool fuse(const std::vector<PriorFactor>& priors, double now, Vec6& x, Mat6& P) const;
+  // If `win` is given it receives the solved copy's nodes and factors.
+  bool fuse(const std::vector<PriorFactor>& priors, double now, Vec6& x, Mat6& P, FusedWindow* win = nullptr) const;
+  FusedWindow snapshotWindow() const;   // this (own-only) graph as plain data
 
   const std::deque<Node>& window() const { return nodes_; }
 

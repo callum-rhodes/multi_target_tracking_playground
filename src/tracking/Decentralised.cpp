@@ -268,7 +268,7 @@ std::vector<Track> DecentralisedFusion::tracks() const {
       tr.id = 0x80000000u | ((p.source.t_id & 0x7Fu) << 24) | (p.source.id & 0xFFFFFFu);
       tr.x = x;
       tr.P = info::invSym(L);
-      tr.status = TrackStatus::Fused;
+      tr.status = TrackStatus::Received;
       tr.fused_from.push_back(p.source);
       all.push_back(std::move(tr));
     }

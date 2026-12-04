@@ -6,7 +6,7 @@
 #include "sensors/Sensor.hpp"
 
 namespace sfsim {
-enum class TrackStatus { Unconfirmed, Confirmed, Fused };
+enum class TrackStatus { Unconfirmed, Confirmed, Fused, Received };   // Received: a neighbour's posterior no local track claims
 
 // Tracks are only unique per node, so anything that holds tracks from several nodes keys by (node, id).
 using TrackKey = uint64_t;
@@ -46,6 +46,12 @@ struct windowMeas{
   bool robust = false;    // whether the factor has been robustified
 };
 
+struct windowPrior {
+  uint32_t node_id = 0;  // window node the prior is attached to
+  Vec3 pos = Vec3::Zero();  // the prior's mean position (for the GUI)
+  uint32_t origin_node = 0, origin_id = 0;  // which neighbour track the prior came from (for the GUI tag)
+};
+
 struct Track {
   uint32_t tracker_id = 0; // TrackerId of the tracker that created this track (for decentralised fusion)
   uint32_t id = 0;
@@ -57,6 +63,15 @@ struct Track {
   // Factor-graph estimator only (empty otherwise), for the GUI overlay:
   std::vector<Vec3> window_pos;                         // node positions, oldest first
   std::vector<windowMeas> window_meas;   // (node index, measurement in world frame)
+  // Posterior shared with other nodes (own-only), valid at tx_t. Own-only tracks only; for the GUI overlay.
+  bool has_tx = false;
+  double tx_t = 0;
+  Vec6 tx_x = Vec6::Zero();
+  Mat6 tx_P = Mat6::Identity();
+  // Fused factor-graph window (priors inserted at their stamps). Fused-view tracks only; for the GUI overlay.
+  std::vector<Vec3> fused_pos;
+  std::vector<windowMeas> fused_meas;
+  std::vector<windowPrior> fused_priors;
 };
 
 // Track information for a prior track that is not locally fused but may inform the local tracker for new spawn candidates.

@@ -316,12 +316,14 @@ bool FactorGraphEstimator::insertPrior(const PriorFactor& p) {
   return true;
 }
 
-bool FactorGraphEstimator::fuse(const std::vector<PriorFactor>& priors, double now, Vec6& xo, Mat6& Po) const {
+bool FactorGraphEstimator::fuse(const std::vector<PriorFactor>& priors, double now, Vec6& xo, Mat6& Po,
+                                FusedWindow* win) const {
   FactorGraphEstimator f = *this;               // priors live only in this copy
   bool any = false;
   for (const PriorFactor& p : priors) any = f.insertPrior(p) || any;
   if (!any) return false;
   f.solve();
+  if (win) *win = f.snapshotWindow();
   xo = f.nodes_.back().x;
   Po = f.P;
   const double dt = now - f.nodes_.back().t;
@@ -332,6 +334,18 @@ bool FactorGraphEstimator::fuse(const std::vector<PriorFactor>& priors, double n
     Po = F * Po * F.transpose() + Q;
   }
   return true;
+}
+
+FactorGraphEstimator::FusedWindow FactorGraphEstimator::snapshotWindow() const {
+  FusedWindow w;
+  for (size_t k = 0; k < nodes_.size(); ++k) {
+    const Node& n = nodes_[k];
+    const uint32_t id = static_cast<uint32_t>(k);
+    w.node_pos.push_back(Vec3(n.x.head<3>()));
+    for (const MeasFactor& m : n.meas) w.meas.push_back({id, m.world, m.robust});
+    for (const PriorFactor& p : n.priors) w.priors.push_back({id, Vec3(p.x.head<3>()), p.origin_node, p.origin_id});
+  }
+  return w;
 }
 
 // Eliminate node 0 by Schur complement. Only the factors touching it are used: the prior,

@@ -80,6 +80,12 @@ class CentralisedTracker : public IFusion {
     Vec6 fx = Vec6::Zero();
     Mat6 fP = Mat6::Identity();
     double ft = 0;
+    FactorGraphEstimator::FusedWindow fwin;   // the fused window as plain data (GUI)
+    // Own-only posterior shared with other nodes, valid at tx_t; refreshed once per scan by refreshFused.
+    bool has_tx = false;
+    double tx_t = 0;
+    Vec6 tx_x = Vec6::Zero();
+    Mat6 tx_P = Mat6::Identity();
   };
 
   // Shared greedy-NN loop for the two track-based phases. Eligibility (confirmed vs tentative) is
