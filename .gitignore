@@ -56,6 +56,9 @@ compile_commands.json
 *.log
 *.bak
 *.swp
+*.patch
+*.orig
+*Zone.Identifier
 
 # vcpkg
 vcpkg_installed/

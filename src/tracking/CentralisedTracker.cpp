@@ -251,15 +251,15 @@ void CentralisedTracker::refreshFused(const std::vector<trackPrior>& priors) {
   }
 }
 
-std::vector<MenuEntry> CentralisedTracker::ownPosteriors(TrackerId node, int ttl) {
-  std::vector<MenuEntry> out;
+std::vector<PosteriorEntry> CentralisedTracker::ownPosteriors(TrackerId node, int ttl) {
+  std::vector<PosteriorEntry> out;
   for (auto& tr : pool_) {
     if (tr.trackInfo.status != TrackStatus::Confirmed) continue;
     double t = last_t_;
     Vec6 x;
     Mat6 L;
     tr.kf.exportPosterior(last_t_, t, x, L);
-    MenuEntry e;
+    PosteriorEntry e;
     e.origin = {node, tr.trackInfo.id};
     e.stamp = t;
     e.x = x;
@@ -324,7 +324,7 @@ std::vector<Measurement> CentralisedTracker::associatePriors(const std::vector<S
 
 // The new track is OWN-ONLY: the prior's mean seeds the state (propagated to the first stored
 // measurement) with a vague covariance, then the stored measurements are replayed. The prior's
-// information is not in this track; the prior stays in the menu and enters only the fused view.
+// information is not in this track; the prior stays in the posterior menu and enters only the fused view.
 void CentralisedTracker::promote(trackPrior& c, const std::vector<Sensor>& sensors) {
   Internal n;
   n.kf = Estimator(params_);

@@ -78,7 +78,7 @@ struct App {
   std::map<uint32_t, std::deque<ErrSample>> errHist;
 
   bool showGrid = true, showFov = true, showTruth = true, showMeas = true, showTracks = true,
-       showTentative = false, showCov = true, showTrails = true, debugClutter = false;
+       showTentative = false, showCov = true, showTrails = false, debugClutter = false;
   bool showGraph = true;
   float measLife = 3.0f;
 

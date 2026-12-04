@@ -43,8 +43,8 @@ class CentralisedTracker : public IFusion {
   // inserted at their stamps. EKF tracks need nothing here (fusedView does the information add).
   void refreshFused(const std::vector<trackPrior>& priors);
 
-  // Own-only posteriors (stamp, x, L) of the Confirmed tracks, for the broadcast menu.
-  std::vector<MenuEntry> ownPosteriors(TrackerId node, int ttl);
+  // Own-only posteriors (stamp, x, L) of the Confirmed tracks, for the broadcast posterior menu.
+  std::vector<PosteriorEntry> ownPosteriors(TrackerId node, int ttl);
 
   // Greedy NN between the offered measurements and the tracks that are Confirmed right now.
   std::vector<Measurement> associateConfirmed(const std::vector<Sensor>& sensors, std::vector<Measurement> ms);

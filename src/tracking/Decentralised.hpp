@@ -32,7 +32,7 @@ class DecentralisedFusion : public IFusion {
     TrackerId id;
     std::vector<SensorId> sensorIds;  // which sensors belong to this node
     CentralisedTracker local;
-    std::map<TrackKey, MenuEntry> menu;           // LWW register per (origin node, origin track id)
+    std::map<TrackKey, PosteriorEntry> sharedPosteriors;           // LWW register per (origin node, origin track id)
     std::vector<Track> fused;                     // this node's view of the world
     std::vector<trackPrior> priors;            // neighbours' confirmed tracks waiting for this node's own evidence
     double next_tx = 0;

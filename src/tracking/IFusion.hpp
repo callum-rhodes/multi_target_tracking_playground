@@ -20,7 +20,7 @@ struct TrackFusionRef {            // identifies one track in the system
 };
 
 // One shared own-evidence posterior. L = P^-1, stored as its upper triangle (21 numbers).
-struct MenuEntry {
+struct PosteriorEntry {
   TrackFusionRef origin;
   double stamp = 0;
   Vec6 x = Vec6::Zero();
