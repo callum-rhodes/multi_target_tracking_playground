@@ -19,7 +19,6 @@ std::unique_ptr<TrajectoryModel> makeTrajectory(const TargetSpec& t) {
 Simulation buildSimulation(const ScenarioConfig& sc) {
   Simulation sim(sc.sim);
   sim.trackerParams() = sc.tracker;     // assign into the sim-owned params: the tracker holds a reference to them
-  if (sc.decentralised) sim.trackerParams().estimator = EstimatorKind::EKF;  // decentralised nodes stay on the EKF
   sim.comms().config() = sc.comms;
 
   std::vector<std::pair<TrackerId, Vec3>> comms_nodes;

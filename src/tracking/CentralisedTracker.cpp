@@ -101,6 +101,13 @@ std::vector<Measurement> CentralisedTracker::associate(const std::vector<Sensor>
 
 // Gate against the fused view (own estimate + claimed priors) when the track has claims.
 double CentralisedTracker::gate(const Internal& tr, const Measurement& m, const Sensor& s) const {
+  if (tr.has_fused) {   // factor graph: the cached fused solve, propagated to now
+    EKF e;
+    e.x = tr.fx;
+    e.P = tr.fP;
+    e.predict(std::max(0.0, last_t_ - tr.ft), params_.q_accel);
+    return e.gateDistance(m, s);
+  }
   if (!tr.has_prior) return tr.kf.gateDistance(m, s);
   EKF e;
   e.x = tr.kf.x();
@@ -187,11 +194,61 @@ std::vector<Track> CentralisedTracker::fusedView(const std::vector<trackPrior>& 
       es += La * xa;
       t.fused_from.push_back(p.source);
     }
+    if (tr.kf.graph()) {   // factor graph: the cached fused solve (see refreshFused), propagated to now
+      if (!tr.has_fused) {
+        t.fused_from.clear();
+      } else {
+        EKF e;
+        e.x = tr.fx;
+        e.P = tr.fP;
+        e.predict(std::max(0.0, last_t_ - tr.ft), params_.q_accel);
+        t.x = e.x;
+        t.P = e.P;
+        t.status = TrackStatus::Fused;
+      }
+      out.push_back(std::move(t));
+      continue;
+    }
     if (!t.fused_from.empty()) {
       info::addInfo(t.x, t.P, Ls, es);
       t.status = TrackStatus::Fused;
     }
     out.push_back(std::move(t));
+  }
+  return out;
+}
+
+// Factor-graph tracks: once per scan, solve a COPY of the own-only window with the claimed priors
+// inserted at their stamps. The own-only graph is never touched, so it only ever marginalises own evidence.
+void CentralisedTracker::refreshFused(const std::vector<trackPrior>& priors) {
+  if (!scanned_) return;   // between scans the cached solve is just propagated (gate / fusedView)
+  for (auto& tr : pool_) {
+    const FactorGraphEstimator* g = tr.kf.graph();
+    if (!g) continue;
+    std::vector<FactorGraphEstimator::PriorFactor> pf;
+    if (tr.trackInfo.status == TrackStatus::Confirmed)
+      for (const auto& p : priors)
+        if (p.claimed_by == tr.trackInfo.id) pf.push_back({p.stamp, p.x, p.L});
+    tr.has_fused = !pf.empty() && g->fuse(pf, last_t_, tr.fx, tr.fP);
+    tr.ft = last_t_;
+  }
+}
+
+std::vector<MenuEntry> CentralisedTracker::ownPosteriors(TrackerId node, int ttl) {
+  std::vector<MenuEntry> out;
+  for (auto& tr : pool_) {
+    if (tr.trackInfo.status != TrackStatus::Confirmed) continue;
+    double t = last_t_;
+    Vec6 x;
+    Mat6 L;
+    tr.kf.exportPosterior(last_t_, t, x, L);
+    MenuEntry e;
+    e.origin = {node, tr.trackInfo.id};
+    e.stamp = t;
+    e.x = x;
+    e.L = packSym(L);
+    e.ttl = ttl;
+    out.push_back(e);
   }
   return out;
 }

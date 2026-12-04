@@ -621,7 +621,7 @@ static void drawControls(App& app) {
       ImGui::SetTooltip("Resets the sim with the same seed, so truth and measurements are\n"
                         "identical in both modes: compare the error plot like-for-like.");
 
-    if (!app.decentralised) {
+    {   // the estimator now applies to both architectures
       ImGui::SeparatorText("Estimator");
       int est = (int)app.estimator;
       const char* estNames[] = {"EKF", "Sliding-window factor graph"};

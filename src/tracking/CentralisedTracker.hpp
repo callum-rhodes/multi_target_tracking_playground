@@ -39,6 +39,13 @@ class CentralisedTracker : public IFusion {
   // Confirmed tracks as (own-only estimate + claimed priors, information add). Status Fused if any claim.
   std::vector<Track> fusedView(const std::vector<trackPrior>& priors) const;
 
+  // Factor-graph tracks, once per scan: re-solve a copy of the own-only window with the claimed priors
+  // inserted at their stamps. EKF tracks need nothing here (fusedView does the information add).
+  void refreshFused(const std::vector<trackPrior>& priors);
+
+  // Own-only posteriors (stamp, x, L) of the Confirmed tracks, for the broadcast menu.
+  std::vector<MenuEntry> ownPosteriors(TrackerId node, int ttl);
+
   // Greedy NN between the offered measurements and the tracks that are Confirmed right now.
   std::vector<Measurement> associateConfirmed(const std::vector<Sensor>& sensors, std::vector<Measurement> ms);
 
@@ -68,6 +75,11 @@ class CentralisedTracker : public IFusion {
     bool has_prior = false;
     Mat6 prior_L = Mat6::Zero();
     Vec6 prior_eta = Vec6::Zero();
+    // Factor graph: cached fused solve (valid at ft), refreshed once per scan by refreshFused.
+    bool has_fused = false;
+    Vec6 fx = Vec6::Zero();
+    Mat6 fP = Mat6::Identity();
+    double ft = 0;
   };
 
   // Shared greedy-NN loop for the two track-based phases. Eligibility (confirmed vs tentative) is

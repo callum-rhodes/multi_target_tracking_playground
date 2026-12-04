@@ -144,9 +144,7 @@ void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Senso
     if (!sensors[n.id].config().enabled) continue;   // a "failed" node goes silent
     if (t + 1e-9 < n.next_tx) continue;
     n.next_tx = t + net_.config().period_s;
-    std::vector<MenuEntry> mine;
-    for (auto& tr : n.local.tracks())
-      if (tr.status == TrackStatus::Confirmed) mine.push_back(ownEntry(n.id, tr, t, tp_.relay_ttl));
+    std::vector<MenuEntry> mine = n.local.ownPosteriors(n.id, tp_.relay_ttl);
 
     // Relay: stored entries verbatim (origin and stamp kept), most informative first, capped.
     std::vector<std::pair<double, const MenuEntry*>> relay;
@@ -180,7 +178,10 @@ void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Senso
   }
 
   // 6. Rebuild each node's fused view: own-only confirmed tracks plus their claimed priors.
-  for (auto& n : nodes_) n.fused = n.local.fusedView(n.priors);
+  for (auto& n : nodes_) {
+    n.local.refreshFused(n.priors);
+    n.fused = n.local.fusedView(n.priors);
+  }
 }
 
 // The priors mirror the menu: one per entry, refreshed from the stored entry every tick (decay never
