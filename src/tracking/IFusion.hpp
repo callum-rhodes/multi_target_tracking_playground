@@ -64,10 +64,12 @@ struct trackPrior {
   TrackFusionRef source;       // (neighbour node, neighbour's local track id): the cue's identity
   Vec6 x = Vec6::Zero();       // prior state estimate ...
   Mat6 P = Mat6::Identity();   // ... and covariance, both valid at `stamp`
+  Mat6 L = Mat6::Identity();   // information (decayed), P = L^-1
   double stamp = 0;            // time of the prior estimate generation; also the freshness clock
   int hits = 0;                // own-sensor hits (consecutive: see prior_reset_misses)
   int misses = 0;              // consecutive scans without a hit
-  bool promoted = false;       // already turned into a local track
+  uint32_t claimed_by = 0;     // local track id whose fused view includes this prior (0 = unclaimed)
+  std::vector<Measurement> stored;  // own measurements gathered while unclaimed (replayed on spawn)
 };
 
 // The seam between layers B and C. centralised and decentralised

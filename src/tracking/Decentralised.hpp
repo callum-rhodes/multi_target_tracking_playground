@@ -46,6 +46,7 @@ class DecentralisedFusion : public IFusion {
   const TrackerParams& tp_;
   CommNetwork& net_;
   std::vector<Node> nodes_;
+  double t_ = 0;   // time of the last step(), used to age unclaimed priors for output
 };
 
 }  // namespace sfsim

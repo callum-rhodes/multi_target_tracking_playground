@@ -1,6 +1,7 @@
 #include "tracking/CentralisedTracker.hpp"
 
 #include <algorithm>
+#include "tracking/InfoForm.hpp"
 #include <limits>
 
 namespace sfsim {
@@ -79,7 +80,7 @@ std::vector<Measurement> CentralisedTracker::associate(const std::vector<Sensor>
         if (used[j]) continue;
         if (pool_[i].sensors_used & sensorBit(ms[j])) continue;  // track already has this sensor's measurement
         const Sensor& s = sensors.at(ms[j].sensor);
-        const double d = pool_[i].kf.gateDistance(ms[j], s);
+        const double d = gate(pool_[i], ms[j], s);
         if (d < params_.gate_chi2 && d < best) { best = d; bi = i; bj = j; }
       }
     }
@@ -96,6 +97,103 @@ std::vector<Measurement> CentralisedTracker::associate(const std::vector<Sensor>
     used[bj] = 1;
   }
   return unclaimed(ms, used);
+}
+
+// Gate against the fused view (own estimate + claimed priors) when the track has claims.
+double CentralisedTracker::gate(const Internal& tr, const Measurement& m, const Sensor& s) const {
+  if (!tr.has_prior) return tr.kf.gateDistance(m, s);
+  EKF e;
+  e.x = tr.kf.x();
+  e.P = tr.kf.P();
+  info::addInfo(e.x, e.P, tr.prior_L, tr.prior_eta);
+  return e.gateDistance(m, s);
+}
+
+void CentralisedTracker::assignPriors(std::vector<trackPrior>& priors) {
+  for (auto& tr : pool_) {
+    tr.has_prior = false;
+    tr.prior_L.setZero();
+    tr.prior_eta.setZero();
+  }
+
+  std::vector<size_t> order(priors.size());
+  for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](size_t a, size_t b) { return priors[a].L.trace() > priors[b].L.trace(); });
+
+  std::vector<std::vector<TrackerId>> origins(pool_.size());   // origin nodes already claimed, per track
+  auto taken = [&](size_t i, TrackerId node) {
+    return std::find(origins[i].begin(), origins[i].end(), node) != origins[i].end();
+  };
+
+  for (size_t k : order) {
+    trackPrior& p = priors[k];
+    // The prior aged to now: for gating and the fused view only, never stored back.
+    Vec6 xa = p.x;
+    Mat6 La = p.L;
+    info::age(xa, La, last_t_ - p.stamp, params_.q_accel);
+    const Mat6 Pa = info::invSym(La);
+    auto dist = [&](size_t i) {
+      const Vec6 d = pool_[i].kf.x() - xa;
+      return d.dot((pool_[i].kf.P() + Pa).ldlt().solve(d));
+    };
+
+    int owner = -1;   // current owner, if it still exists and is confirmed
+    if (p.claimed_by != 0)
+      for (size_t i = 0; i < pool_.size(); ++i)
+        if (pool_[i].trackInfo.id == p.claimed_by && pool_[i].trackInfo.status == TrackStatus::Confirmed) {
+          owner = static_cast<int>(i);
+          break;
+        }
+
+    int pick = -1;
+    if (owner >= 0 && !taken(owner, p.source.t_id) && dist(owner) < params_.prior_release_chi2) {
+      pick = owner;                                  // keep the claim (loose gate)
+    } else {
+      double best = params_.prior_claim_chi2;        // new claim (tight gate)
+      for (size_t i = 0; i < pool_.size(); ++i) {
+        if (pool_[i].trackInfo.status != TrackStatus::Confirmed || taken(i, p.source.t_id)) continue;
+        const double d = dist(i);
+        if (d < best) { best = d; pick = static_cast<int>(i); }
+      }
+    }
+
+    if (pick < 0) { p.claimed_by = 0; continue; }
+    Internal& tr = pool_[pick];
+    if (p.claimed_by != tr.trackInfo.id) { p.hits = 0; p.misses = 0; p.stored.clear(); }
+    p.claimed_by = tr.trackInfo.id;
+    origins[pick].push_back(p.source.t_id);
+    tr.has_prior = true;
+    tr.prior_L += La;
+    tr.prior_eta += La * xa;
+  }
+}
+
+std::vector<Track> CentralisedTracker::fusedView(const std::vector<trackPrior>& priors) const {
+  std::vector<Track> out;
+  for (const auto& tr : pool_) {
+    if (tr.trackInfo.status != TrackStatus::Confirmed) continue;
+    Track t = tr.trackInfo;
+    t.x = tr.kf.x();
+    t.P = tr.kf.P();
+    Mat6 Ls = Mat6::Zero();
+    Vec6 es = Vec6::Zero();
+    for (const auto& p : priors) {
+      if (p.claimed_by != t.id) continue;
+      Vec6 xa = p.x;
+      Mat6 La = p.L;
+      info::age(xa, La, last_t_ - p.stamp, params_.q_accel);
+      Ls += La;
+      es += La * xa;
+      t.fused_from.push_back(p.source);
+    }
+    if (!t.fused_from.empty()) {
+      info::addInfo(t.x, t.P, Ls, es);
+      t.status = TrackStatus::Fused;
+    }
+    out.push_back(std::move(t));
+  }
+  return out;
 }
 
 std::vector<Measurement> CentralisedTracker::associatePriors(const std::vector<Sensor>& sensors,
@@ -117,7 +215,7 @@ std::vector<Measurement> CentralisedTracker::associatePriors(const std::vector<S
   struct Pair { double d; size_t c, m; };
   std::vector<Pair> pairs;
   for (size_t c = 0; c < priors.size(); ++c) {
-    if (priors[c].promoted) continue;  // already a real track; only a marker now
+    if (priors[c].claimed_by != 0) continue;  // claimed: informs a track's fused view instead
     for (size_t m = 0; m < ms.size(); ++m) {
       const double d = aged[c].gateDistance(ms[m], sensors.at(ms[m].sensor));
       if (d < params_.gate_chi2) pairs.push_back({d, c, m});
@@ -133,36 +231,52 @@ std::vector<Measurement> CentralisedTracker::associatePriors(const std::vector<S
     trackPrior& c = priors[pr.c];
     ++c.hits;
     c.misses = 0;
-    if (c.hits >= params_.prior_confirm_hits)
-      promote(c, aged[pr.c], ms[pr.m], sensors.at(ms[pr.m].sensor));
+    c.stored.push_back(ms[pr.m]);
+    if (c.hits >= params_.prior_confirm_hits) promote(c, sensors);
   }
 
   // Misses: enough in a row wipe the hit counter, but the candidate itself survives. Only the
   // neighbour's track going stale (handled by the fusion layer) removes it.
   for (size_t c = 0; c < priors.size(); ++c) {
-    if (priors[c].promoted || hit[c]) continue;  // (promoted this scan => hit[c] is set)
+    if (priors[c].claimed_by != 0 || hit[c]) continue;
     if (++priors[c].misses >= params_.prior_reset_misses) {
       priors[c].hits = 0;
+      priors[c].stored.clear();
       priors[c].misses = 0;
     }
   }
   return unclaimed(ms, used);
 }
 
-void CentralisedTracker::promote(trackPrior& c, const EKF& aged, const Measurement& m, const Sensor& s) {
+// The new track is OWN-ONLY: the prior's mean seeds the state (propagated to the first stored
+// measurement) with a vague covariance, then the stored measurements are replayed. The prior's
+// information is not in this track; the prior stays in the menu and enters only the fused view.
+void CentralisedTracker::promote(trackPrior& c, const std::vector<Sensor>& sensors) {
   Internal n;
-  n.kf = Estimator(params_, aged.x, aged.P);
-  // The neighbour's estimate contains none of THIS node's measurements (priors are never
-  // broadcast), so a plain Kalman update with our independent measurement is statistically valid.
-  n.kf.update(m, s);
+  n.kf = Estimator(params_);
+  const double t0 = c.stored.front().time;
+  n.kf.x() = c.x;
+  n.kf.x().head<3>() += c.x.tail<3>() * (t0 - c.stamp);   // mean only (dt may be negative)
+  n.kf.P().setZero();
+  n.kf.P().topLeftCorner<3, 3>() = Mat3::Identity() * params_.prior_seed_pos_sigma * params_.prior_seed_pos_sigma;
+  n.kf.P().bottomRightCorner<3, 3>() = Mat3::Identity() * params_.init_vel_sigma * params_.init_vel_sigma;
+  double tk = t0;
+  for (const Measurement& m : c.stored) {
+    if (m.time > tk) { n.kf.predict(m.time - tk, params_.q_accel); tk = m.time; }
+    n.kf.update(m, sensors.at(m.sensor));
+  }
+  if (last_t_ > tk) n.kf.predict(last_t_ - tk, params_.q_accel);
   n.trackInfo.id = next_id_++;
   n.trackInfo.tracker_id = t_id_;
-  n.trackInfo.hits = c.hits;                      // genuine own-sensor evidence
+  n.trackInfo.hits = static_cast<int>(c.stored.size());   // genuine own-sensor evidence
   n.trackInfo.misses = 0;
-  n.trackInfo.status = TrackStatus::Confirmed;    // enters the pool confirmed
-  n.sensors_used = sensorBit(m);             // updated this scan, so endScan won't count a miss
+  n.trackInfo.status = TrackStatus::Confirmed;
+  n.sensors_used = sensorBit(c.stored.back());            // updated this scan, so endScan won't count a miss
+  c.claimed_by = n.trackInfo.id;
+  c.hits = 0;
+  c.misses = 0;
+  c.stored.clear();
   pool_.push_back(std::move(n));
-  c.promoted = true;
 }
 
 void CentralisedTracker::spawnTentatives(const std::vector<Sensor>& sensors, const std::vector<Measurement>& ms) {

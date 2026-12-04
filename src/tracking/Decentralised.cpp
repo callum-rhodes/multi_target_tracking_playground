@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "tracking/InfoForm.hpp"
 
 namespace sfsim {
 
@@ -87,6 +88,12 @@ Track entryTrack(const MenuEntry& e, double now, double tau) {
   return tr;
 }
 
+// Decayed information of an entry at its own stamp, rebuilt from the stored entry each call.
+Mat6 decayedInfo(const MenuEntry& e, double now, double tau) {
+  const double w = tau > 0 ? std::exp(-std::max(0.0, now - e.stamp) / tau) : 1.0;
+  return w * unpackSym(e.L);
+}
+
 }  // namespace
 
 DecentralisedFusion::DecentralisedFusion(const TrackerParams& tp, size_t n, CommNetwork& net)
@@ -99,6 +106,7 @@ DecentralisedFusion::DecentralisedFusion(const TrackerParams& tp, size_t n, Comm
 
 void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Sensor>& sensors,
                                const std::vector<Measurement>& ms) {
+  t_ = t;
   // Per-node measurement lists. Each list is fed through the node's phases and shrinks as
   // phases claim measurements, so what is left at the end is exactly what spawns tentatives.
   std::vector<std::vector<Measurement>> byNode(nodes_.size());
@@ -108,10 +116,30 @@ void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Senso
   //    so it coasts. The "was there a scan?" decision is made here, from the original input.
   for (size_t k = 0; k < nodes_.size(); ++k) {
     nodes_[k].local.beginScan(t, nodes_[k].id, sensors[k].scannedAt(t));
-    byNode[k] = nodes_[k].local.associateConfirmed(sensors, std::move(byNode[k]));
   }
 
-  // 2. Broadcast own confirmed tracks, plus relayed menu entries, on a slower schedule than the sim tick.
+  // 2. Receive: last-writer-wins per (origin node, origin track). Idempotent, so duplicates and loops are harmless.
+  for (auto& n : nodes_) {
+    for (auto& p : net_.deliver(t, n.id))
+      for (const auto& e : p.menu) {
+        if (e.origin.t_id == n.id) continue;         // echo of our own track
+        auto [it, fresh] = n.menu.try_emplace(trackKey(e.origin.t_id, e.origin.id), e);
+        if (!fresh && (e.stamp > it->second.stamp || (e.stamp == it->second.stamp && e.ttl > it->second.ttl)))
+          it->second = e;
+      }
+    std::erase_if(n.menu, [&](const auto& kv) { return t - kv.second.stamp > tp_.stale_after_s; });
+  }
+
+  // 3. Sync priors with the menu, assign them to confirmed tracks, then associate confirmed tracks
+  //    (gated on the fused view). Done before the broadcast so the posterior sent includes this scan.
+  for (size_t k = 0; k < nodes_.size(); ++k) {
+    Node& n = nodes_[k];
+    updatePriors(n, t);
+    n.local.assignPriors(n.priors);
+    byNode[k] = n.local.associateConfirmed(sensors, std::move(byNode[k]));
+  }
+
+  // 4. Broadcast own-only confirmed tracks, plus relayed menu entries, on a slower schedule than the sim tick.
   for (auto& n : nodes_) {
     if (!sensors[n.id].config().enabled) continue;   // a "failed" node goes silent
     if (t + 1e-9 < n.next_tx) continue;
@@ -139,24 +167,11 @@ void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Senso
     }
   }
 
-  // 3. Receive: last-writer-wins per (origin node, origin track). Idempotent, so duplicates and loops are harmless.
-  for (auto& n : nodes_) {
-    for (auto& p : net_.deliver(t, n.id))
-      for (const auto& e : p.menu) {
-        if (e.origin.t_id == n.id) continue;         // echo of our own track
-        auto [it, fresh] = n.menu.try_emplace(trackKey(e.origin.t_id, e.origin.id), e);
-        if (!fresh && (e.stamp > it->second.stamp || (e.stamp == it->second.stamp && e.ttl > it->second.ttl)))
-          it->second = e;
-      }
-    std::erase_if(n.menu, [&](const auto& kv) { return t - kv.second.stamp > tp_.stale_after_s; });
-  }
-
-  // 4. Local filtering, second half, now that this tick's packets are in. The order is the
+  // 5. Local filtering, second half, now that this tick's packets are in. The order is the
   //    priority order: priors (informed by a neighbour, tight gate) before existing
   //    tentatives (vague, wide gate), and spawning only from what nobody claimed.
   for (size_t k = 0; k < nodes_.size(); ++k) {
     Node& n = nodes_[k];
-    updatePriors(n, t);
     // byNode measurements eaten by each function, so the remainder is passed to the next phase.
     byNode[k] = n.local.associatePriors(sensors, std::move(byNode[k]), n.priors);
     byNode[k] = n.local.associateTentative(sensors, std::move(byNode[k]));
@@ -164,58 +179,30 @@ void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Senso
     n.local.endScan();
   }
 
-  // 5. Rebuild each node's fused view.
-  for (auto& n : nodes_) n.fused = TrackFusion(n, t);
+  // 6. Rebuild each node's fused view: own-only confirmed tracks plus their claimed priors.
+  for (auto& n : nodes_) n.fused = n.local.fusedView(n.priors);
 }
 
+// The priors mirror the menu: one per entry, refreshed from the stored entry every tick (decay never
+// accumulates). Claims, hit counters and stored measurements survive a refresh. Whether a prior is
+// explained by a track is decided by CentralisedTracker::assignPriors, not here.
 void DecentralisedFusion::updatePriors(Node& n, double t) const {
-  // What this node already tracks itself, after this tick's association against confirmed tracks.
-  // (Local tentatives are deliberately left out: if one covers the same target as a candidate,
-  // the candidate is tried first, so it takes the measurements and the tentative starves.)
-  std::vector<Track> mine;
-  for (auto& tr : n.local.tracks()) if (tr.status == TrackStatus::Confirmed) mine.push_back(tr);
-
-  // 1. Refresh the priors we hold from the menu. States update; counters do not.
-  for (const auto& [key, e] : n.menu)
-    if (trackPrior* p = findPriors(n.priors, e.origin.t_id, e.origin.id)) {
-      const Track tr = entryTrack(e, t, tp_.info_decay_tau_s);
-      p->x = tr.x;
-      p->P = tr.P;
-      p->stamp = e.stamp;
-    }
-
-  // 2. Forget priors whose source went stale (whatever their hit count), and unpromoted
-  //    ones this node now tracks itself. A promoted candidate stays as a marker until stale so
-  //    the same neighbour track cannot be re-adopted as a second candidate.
-  std::erase_if(n.priors, [&](const trackPrior& p) {
-    if (t - p.stamp > tp_.stale_after_s) return true;
-    return !p.promoted && explainedBy(agedTrack(p, t, tp_.q_accel), mine, tp_.track_gate_chi2);
-  });
-
-  // 3. Create priors from fresh remote tracks that nothing we hold explains: not one of our
-  //    own confirmed tracks (track-to-track check), and not a candidate we already created for
-  //    the same target from a different neighbour.
   for (const auto& [key, e] : n.menu) {
-    if (t - e.stamp > tp_.stale_after_s) continue;
-    if (findPriors(n.priors, e.origin.t_id, e.origin.id)) continue;   // already known (refreshed above)
-
-    const Track trIn = entryTrack(e, t, tp_.info_decay_tau_s);
-    Track aged = trIn;
-    ageEstimate(aged.x, aged.P, t - e.stamp, tp_.q_accel);
-    if (explainedBy(aged, mine, tp_.track_gate_chi2)) continue;
-
-    bool duplicate = false;
-    for (const trackPrior& p : n.priors)
-      if (t2tDist(aged, agedTrack(p, t, tp_.q_accel)) < tp_.track_gate_chi2) { duplicate = true; break; }
-    if (duplicate) continue;
-
-    trackPrior p;
-    p.source = e.origin;
-    p.x = trIn.x;
-    p.P = trIn.P;
-    p.stamp = e.stamp;
-    n.priors.push_back(p);
+    trackPrior* p = findPriors(n.priors, e.origin.t_id, e.origin.id);
+    if (!p) {
+      n.priors.emplace_back();
+      p = &n.priors.back();
+      p->source = e.origin;
+    }
+    p->x = e.x;
+    p->L = decayedInfo(e, t, tp_.info_decay_tau_s);
+    p->P = invSym(p->L);
+    p->stamp = e.stamp;
   }
+  // Gone from the menu (stale, or the origin track was deleted / renumbered): forget.
+  std::erase_if(n.priors, [&](const trackPrior& p) {
+    return n.menu.find(trackKey(p.source.t_id, p.source.id)) == n.menu.end();
+  });
 }
 
 std::vector<Track> DecentralisedFusion::TrackFusion(const Node& self, double t) const {
@@ -269,6 +256,21 @@ std::vector<Track> DecentralisedFusion::tracks() const {
     all.insert(all.end(), n.fused.begin(), n.fused.end());   // confirmed: post-fusion track list of this node
     for (const auto& t : n.local.tracks())
       if (t.status == TrackStatus::Unconfirmed) all.push_back(t);  // tentative + unfused: this node's own, unfused
+    // Unclaimed menu priors: targets only remote sensors have seen so far still show up on this node.
+    for (const auto& p : n.priors) {
+      if (p.claimed_by != 0) continue;
+      Vec6 x = p.x;
+      Mat6 L = p.L;
+      info::age(x, L, t_ - p.stamp, tp_.q_accel);
+      Track tr;
+      tr.tracker_id = n.id;
+      tr.id = 0x80000000u | ((p.source.t_id & 0x7Fu) << 24) | (p.source.id & 0xFFFFFFu);
+      tr.x = x;
+      tr.P = info::invSym(L);
+      tr.status = TrackStatus::Fused;
+      tr.fused_from.push_back(p.source);
+      all.push_back(std::move(tr));
+    }
   }
   return all;
 }
