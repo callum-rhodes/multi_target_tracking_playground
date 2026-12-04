@@ -1,5 +1,6 @@
 #pragma once
 #include <vector>
+#include <array>
 #include <utility>
 #include "sensors/Measurement.hpp"
 #include "sensors/Sensor.hpp"
@@ -17,6 +18,27 @@ struct TrackFusionRef {            // identifies one track in the system
   TrackerId t_id = 0;   // which node fused from
   uint32_t id = 0;      // that node's local track id
 };
+
+// One shared own-evidence posterior. L = P^-1, stored as its upper triangle (21 numbers).
+struct MenuEntry {
+  TrackFusionRef origin;
+  double stamp = 0;
+  Vec6 x = Vec6::Zero();
+  std::array<double, 21> L{};
+  int ttl = 0;                    // hops this entry may still be forwarded
+};
+inline std::array<double, 21> packSym(const Mat6& L) {
+  std::array<double, 21> a{};
+  int k = 0;
+  for (int i = 0; i < 6; ++i) for (int j = i; j < 6; ++j) a[k++] = L(i, j);
+  return a;
+}
+inline Mat6 unpackSym(const std::array<double, 21>& a) {
+  Mat6 L;
+  int k = 0;
+  for (int i = 0; i < 6; ++i) for (int j = i; j < 6; ++j) L(i, j) = L(j, i) = a[k++];
+  return L;
+}
 
 struct windowMeas{
   uint32_t node_id = 0;  // which node's window this measurement came from

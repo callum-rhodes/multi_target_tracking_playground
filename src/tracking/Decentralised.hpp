@@ -1,5 +1,6 @@
 #pragma once
 #include <deque>
+#include <map>
 #include <random>
 #include <vector>
 #include "tracking/IFusion.hpp"
@@ -31,7 +32,7 @@ class DecentralisedFusion : public IFusion {
     TrackerId id;
     std::vector<SensorId> sensorIds;  // which sensors belong to this node
     CentralisedTracker local;
-    std::unordered_map<SensorId, Packet> latest;  // newest packet per peer
+    std::map<TrackKey, MenuEntry> menu;           // LWW register per (origin node, origin track id)
     std::vector<Track> fused;                     // this node's view of the world
     std::vector<trackPrior> priors;            // neighbours' confirmed tracks waiting for this node's own evidence
     double next_tx = 0;

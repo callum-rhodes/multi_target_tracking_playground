@@ -1,6 +1,7 @@
 #include "tracking/Decentralised.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace sfsim {
 
@@ -59,6 +60,33 @@ trackPrior* findPriors(std::vector<trackPrior>& v, TrackerId from, uint32_t id) 
   return nullptr;
 }
 
+Mat6 invSym(const Mat6& A) {
+  const Mat6 inv = A.ldlt().solve(Mat6::Identity());
+  return 0.5 * (inv + inv.transpose());
+}
+
+MenuEntry ownEntry(TrackerId node, const Track& tr, double stamp, int ttl) {
+  MenuEntry e;
+  e.origin = {node, tr.id};
+  e.stamp = stamp;
+  e.x = tr.x;
+  e.L = packSym(invSym(tr.P));
+  e.ttl = ttl;
+  return e;
+}
+
+// The entry as a Track at its own stamp (not aged). Information is scaled by exp(-age/tau),
+// recomputed from the stored entry on every call, so decay never accumulates.
+Track entryTrack(const MenuEntry& e, double now, double tau) {
+  const double w = tau > 0 ? std::exp(-std::max(0.0, now - e.stamp) / tau) : 1.0;
+  Track tr;
+  tr.tracker_id = e.origin.t_id;
+  tr.id = e.origin.id;
+  tr.x = e.x;
+  tr.P = invSym(w * unpackSym(e.L));
+  return tr;
+}
+
 }  // namespace
 
 DecentralisedFusion::DecentralisedFusion(const TrackerParams& tp, size_t n, CommNetwork& net)
@@ -83,26 +111,45 @@ void DecentralisedFusion::step(double t, TrackerId t_id, const std::vector<Senso
     byNode[k] = nodes_[k].local.associateConfirmed(sensors, std::move(byNode[k]));
   }
 
-  // 2. Broadcast confirmed local tracks on a slower schedule than the sim tick.
+  // 2. Broadcast own confirmed tracks, plus relayed menu entries, on a slower schedule than the sim tick.
   for (auto& n : nodes_) {
     if (!sensors[n.id].config().enabled) continue;   // a "failed" node goes silent
     if (t + 1e-9 < n.next_tx) continue;
     n.next_tx = t + net_.config().period_s;
-    std::vector<Track> mine;
-    for (auto& tr : n.local.tracks()) if (tr.status == TrackStatus::Confirmed) mine.push_back(tr);
+    std::vector<MenuEntry> mine;
+    for (auto& tr : n.local.tracks())
+      if (tr.status == TrackStatus::Confirmed) mine.push_back(ownEntry(n.id, tr, t, tp_.relay_ttl));
+
+    // Relay: stored entries verbatim (origin and stamp kept), most informative first, capped.
+    std::vector<std::pair<double, const MenuEntry*>> relay;
+    for (const auto& [key, e] : n.menu)
+      if (e.ttl > 0 && t - e.stamp <= tp_.stale_after_s) relay.emplace_back(unpackSym(e.L).trace(), &e);
+    std::stable_sort(relay.begin(), relay.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    relay.resize(std::min(relay.size(), static_cast<size_t>(std::max(0, tp_.relay_top_k))));
+
     for (auto& peer : nodes_) {
       if (peer.id == n.id) continue; // don't send to self
-      Packet p; p.from = n.id; p.to = peer.id; p.stamp = t; p.tracks = mine;
+      Packet p; p.from = n.id; p.to = peer.id; p.stamp = t; p.menu = mine;
+      for (const auto& [score, e] : relay) {
+        if (e->origin.t_id == peer.id) continue;     // never send an entry back to its origin
+        p.menu.push_back(*e);
+        p.menu.back().ttl = e->ttl - 1;
+      }
       net_.send(t, std::move(p));
     }
   }
 
-  // 3. Receive: keep only the newest packet per peer.
-  for (auto& n : nodes_)
-    for (auto& p : net_.deliver(t, n.id)) {
-      auto& slot = n.latest[p.from];
-      if (p.stamp >= slot.stamp) slot = std::move(p);
-    }
+  // 3. Receive: last-writer-wins per (origin node, origin track). Idempotent, so duplicates and loops are harmless.
+  for (auto& n : nodes_) {
+    for (auto& p : net_.deliver(t, n.id))
+      for (const auto& e : p.menu) {
+        if (e.origin.t_id == n.id) continue;         // echo of our own track
+        auto [it, fresh] = n.menu.try_emplace(trackKey(e.origin.t_id, e.origin.id), e);
+        if (!fresh && (e.stamp > it->second.stamp || (e.stamp == it->second.stamp && e.ttl > it->second.ttl)))
+          it->second = e;
+      }
+    std::erase_if(n.menu, [&](const auto& kv) { return t - kv.second.stamp > tp_.stale_after_s; });
+  }
 
   // 4. Local filtering, second half, now that this tick's packets are in. The order is the
   //    priority order: priors (informed by a neighbour, tight gate) before existing
@@ -128,14 +175,14 @@ void DecentralisedFusion::updatePriors(Node& n, double t) const {
   std::vector<Track> mine;
   for (auto& tr : n.local.tracks()) if (tr.status == TrackStatus::Confirmed) mine.push_back(tr);
 
-  // 1. Refresh the priors we hold from the newest packets. States update; counters do not.
-  for (const auto& [from, pkt] : n.latest)
-    for (const Track& trIn : pkt.tracks)
-      if (trackPrior* p = findPriors(n.priors, from, trIn.id); p && pkt.stamp > p->stamp) {
-        p->x = trIn.x;
-        p->P = trIn.P;
-        p->stamp = pkt.stamp;
-      }
+  // 1. Refresh the priors we hold from the menu. States update; counters do not.
+  for (const auto& [key, e] : n.menu)
+    if (trackPrior* p = findPriors(n.priors, e.origin.t_id, e.origin.id)) {
+      const Track tr = entryTrack(e, t, tp_.info_decay_tau_s);
+      p->x = tr.x;
+      p->P = tr.P;
+      p->stamp = e.stamp;
+    }
 
   // 2. Forget priors whose source went stale (whatever their hit count), and unpromoted
   //    ones this node now tracks itself. A promoted candidate stays as a marker until stale so
@@ -148,27 +195,26 @@ void DecentralisedFusion::updatePriors(Node& n, double t) const {
   // 3. Create priors from fresh remote tracks that nothing we hold explains: not one of our
   //    own confirmed tracks (track-to-track check), and not a candidate we already created for
   //    the same target from a different neighbour.
-  for (const auto& [from, pkt] : n.latest) {
-    if (t - pkt.stamp > tp_.stale_after_s) continue;
-    for (const Track& trIn : pkt.tracks) {
-      if (findPriors(n.priors, from, trIn.id)) continue;   // already known (refreshed above)
+  for (const auto& [key, e] : n.menu) {
+    if (t - e.stamp > tp_.stale_after_s) continue;
+    if (findPriors(n.priors, e.origin.t_id, e.origin.id)) continue;   // already known (refreshed above)
 
-      Track aged = trIn;
-      ageEstimate(aged.x, aged.P, t - pkt.stamp, tp_.q_accel);
-      if (explainedBy(aged, mine, tp_.track_gate_chi2)) continue;
+    const Track trIn = entryTrack(e, t, tp_.info_decay_tau_s);
+    Track aged = trIn;
+    ageEstimate(aged.x, aged.P, t - e.stamp, tp_.q_accel);
+    if (explainedBy(aged, mine, tp_.track_gate_chi2)) continue;
 
-      bool duplicate = false;
-      for (const trackPrior& p : n.priors)
-        if (t2tDist(aged, agedTrack(p, t, tp_.q_accel)) < tp_.track_gate_chi2) { duplicate = true; break; }
-      if (duplicate) continue;
+    bool duplicate = false;
+    for (const trackPrior& p : n.priors)
+      if (t2tDist(aged, agedTrack(p, t, tp_.q_accel)) < tp_.track_gate_chi2) { duplicate = true; break; }
+    if (duplicate) continue;
 
-      trackPrior p;
-      p.source = {from, trIn.id};
-      p.x = trIn.x;
-      p.P = trIn.P;
-      p.stamp = pkt.stamp;
-      n.priors.push_back(p);
-    }
+    trackPrior p;
+    p.source = e.origin;
+    p.x = trIn.x;
+    p.P = trIn.P;
+    p.stamp = e.stamp;
+    n.priors.push_back(p);
   }
 }
 
@@ -176,12 +222,17 @@ std::vector<Track> DecentralisedFusion::TrackFusion(const Node& self, double t) 
   std::vector<Track> fusedTracks;
   for (auto& tr : self.local.tracks()) if (tr.status == TrackStatus::Confirmed) fusedTracks.push_back(tr);
 
-  for (const auto& [from, pkt] : self.latest) {
-    if (t - pkt.stamp > tp_.stale_after_s) continue;
+  // Group fresh menu entries by origin node (one greedy pass per origin, as before per peer),
+  // aged to "now" (latency + age). Reuse EKF::predict.
+  std::map<TrackerId, std::vector<Track>> byOrigin;
+  for (const auto& [key, e] : self.menu) {
+    if (t - e.stamp > tp_.stale_after_s) continue;
+    Track tr = entryTrack(e, t, tp_.info_decay_tau_s);
+    ageEstimate(tr.x, tr.P, t - e.stamp, tp_.q_accel);
+    byOrigin[e.origin.t_id].push_back(std::move(tr));
+  }
 
-    // Bring the peer's tracks forward to "now" (latency + age). Reuse EKF::predict.
-    std::vector<Track> remote = pkt.tracks;
-    for (auto& trIn : remote) ageEstimate(trIn.x, trIn.P, t - pkt.stamp, tp_.q_accel);
+  for (auto& [from, remote] : byOrigin) {
 
     // Greedy NN association: sort all gated pairs by distance, accept in order.
     struct Cand { double d; size_t i, j; };

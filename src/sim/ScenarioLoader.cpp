@@ -179,7 +179,8 @@ ScenarioConfig parse(const YAML::Node& root) {
 
   if (const YAML::Node t = root["tracker"]) {
     checkKeys(t, {"q_accel", "gate_chi2", "confirm_hits", "delete_misses", "delete_misses_tentative",
-                  "init_vel_sigma", "stale_after_s", "track_gate_chi2", "prior_confirm_hits", "prior_reset_misses"}, "tracker");
+                  "init_vel_sigma", "stale_after_s", "track_gate_chi2", "prior_confirm_hits", "prior_reset_misses",
+                  "info_decay_tau_s", "relay_ttl", "relay_top_k"}, "tracker");
     TrackerParams& p = sc.tracker;
     p.q_accel = opt(t, "q_accel", p.q_accel);
     p.gate_chi2 = opt(t, "gate_chi2", p.gate_chi2);
@@ -191,6 +192,9 @@ ScenarioConfig parse(const YAML::Node& root) {
     p.track_gate_chi2 = opt(t, "track_gate_chi2", p.track_gate_chi2);
     p.prior_confirm_hits = opt(t, "prior_confirm_hits", p.prior_confirm_hits);
     p.prior_reset_misses = opt(t, "prior_reset_misses", p.prior_reset_misses);
+    p.info_decay_tau_s = opt(t, "info_decay_tau_s", p.info_decay_tau_s);
+    p.relay_ttl = opt(t, "relay_ttl", p.relay_ttl);
+    p.relay_top_k = opt(t, "relay_top_k", p.relay_top_k);
   }
 
   parseList(need(root, "sensors"), "sensors", sc.sensors, parseSensor);
