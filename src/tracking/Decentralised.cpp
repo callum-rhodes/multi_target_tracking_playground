@@ -6,22 +6,6 @@
 
 namespace sfsim {
 
-void covarianceIntersection(const Vec6& xa, const Mat6& Pa, const Vec6& xb, const Mat6& Pb,
-                            Vec6& x, Mat6& P) {
-  const Mat6 Ia = Pa.inverse(), Ib = Pb.inverse();
-  double best_tr = 1e300;
-  for (int k = 0; k <= 20; ++k) {
-    const double w = k / 20.0;
-    const Mat6 Pw = (w * Ia + (1 - w) * Ib).inverse();
-    const double tr = Pw.trace();
-    if (tr < best_tr) {
-      best_tr = tr;
-      P = Pw;
-      x = Pw * (w * Ia * xa + (1 - w) * Ib * xb);
-    }
-  }
-}
-
 namespace { // Private helpers
 
 // Track-to-track Mahalanobis distance. Treats the errors as independent (they aren't
@@ -64,16 +48,6 @@ trackPrior* findPriors(std::vector<trackPrior>& v, TrackerId from, uint32_t id) 
 Mat6 invSym(const Mat6& A) {
   const Mat6 inv = A.ldlt().solve(Mat6::Identity());
   return 0.5 * (inv + inv.transpose());
-}
-
-PosteriorEntry ownEntry(TrackerId node, const Track& tr, double stamp, int ttl) {
-  PosteriorEntry e;
-  e.origin = {node, tr.id};
-  e.stamp = stamp;
-  e.x = tr.x;
-  e.L = packSym(invSym(tr.P));
-  e.ttl = ttl;
-  return e;
 }
 
 // The entry as a Track at its own stamp (not aged). Information is scaled by exp(-age/tau),
@@ -204,51 +178,6 @@ void DecentralisedFusion::updatePriors(Node& n, double t) const {
   std::erase_if(n.priors, [&](const trackPrior& p) {
     return n.sharedPosteriors.find(trackKey(p.source.t_id, p.source.id)) == n.sharedPosteriors.end();
   });
-}
-
-std::vector<Track> DecentralisedFusion::TrackFusion(const Node& self, double t) const {
-  std::vector<Track> fusedTracks;
-  for (auto& tr : self.local.tracks()) if (tr.status == TrackStatus::Confirmed) fusedTracks.push_back(tr);
-
-  // Group fresh posterior menu entries by origin node (one greedy pass per origin, as before per peer),
-  // aged to "now" (latency + age). Reuse EKF::predict.
-  std::map<TrackerId, std::vector<Track>> byOrigin;
-  for (const auto& [key, e] : self.sharedPosteriors) {
-    if (t - e.stamp > tp_.stale_after_s) continue;
-    Track tr = entryTrack(e, t, tp_.info_decay_tau_s);
-    ageEstimate(tr.x, tr.P, t - e.stamp, tp_.q_accel);
-    byOrigin[e.origin.t_id].push_back(std::move(tr));
-  }
-
-  for (auto& [from, remote] : byOrigin) {
-
-    // Greedy NN association: sort all gated pairs by distance, accept in order.
-    struct Cand { double d; size_t i, j; };
-    std::vector<Cand> cands;
-    for (size_t i = 0; i < fusedTracks.size(); ++i)
-      for (size_t j = 0; j < remote.size(); ++j) {
-        const double d = t2tDist(fusedTracks[i], remote[j]);
-        if (d < tp_.track_gate_chi2) cands.push_back({d, i, j});
-      }
-    std::sort(cands.begin(), cands.end(), [](auto& a, auto& b) { return a.d < b.d; });
-
-    std::vector<bool> usedV(fusedTracks.size(), false), usedR(remote.size(), false);
-    for (auto& c : cands) {
-      if (usedV[c.i] || usedR[c.j]) continue;
-      usedV[c.i] = usedR[c.j] = true;
-      fusedTracks[c.i].fused_from.push_back({from, remote[c.j].id});      // record the incoming belief
-      Vec6 x; Mat6 P;
-      // --- [Optional] --- Linearise distance at the gate boundary to avoid flickering
-      // const double r = std::sqrt(c.d);
-      // const double delta = std::sqrt(0.5 * tp_.track_gate_chi2);
-      // const double w = (r <= delta) ? 1.0 : delta / r;
-      // remote[c.j].P /= w;
-      // --- [Optional] ---
-      covarianceIntersection(fusedTracks[c.i].x, fusedTracks[c.i].P, remote[c.j].x, remote[c.j].P, x, P);
-      fusedTracks[c.i].x = x; fusedTracks[c.i].P = P; fusedTracks[c.i].status = TrackStatus::Fused;
-    }
-  }
-  return fusedTracks;
 }
 
 std::vector<Track> DecentralisedFusion::tracks() const {
