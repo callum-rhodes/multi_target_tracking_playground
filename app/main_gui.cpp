@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
+#include "imgui_internal.h"   // DockBuilderGetCentralNode
 
 #include "sim/Simulation.hpp"
 #include "sim/Scenario.hpp"
@@ -80,6 +81,7 @@ struct App {
   bool showGrid = true, showFov = true, showTruth = true, showMeas = true, showTracks = true,
        showTentative = false, showCov = true, showTrails = false, debugClutter = false;
   bool showGraph = true;
+  bool showLegend = true;
   float measLife = 3.0f;
 
   std::unordered_map<uint32_t, std::deque<Vec3>> truthTrail;
@@ -623,6 +625,130 @@ static void drawScenarioUi(App& app, ScenarioBrowser& br, bool& quit) {
   }
 }
 
+// ---------------------------------------------------------------- legend
+// Floating legend. Icons reuse the colours/shapes from drawScene; entries follow the same
+// visibility conditions as the things they describe.
+static void drawLegend(App& app, ImVec2 anchor) {
+  if (!app.showLegend) return;
+  ImGui::SetNextWindowPos(anchor, ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));  // pivot: top-right
+  ImGui::SetNextWindowBgAlpha(0.7f);
+  if (!ImGui::Begin("Legend", &app.showLegend,
+                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
+                    ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGui::End();
+    return;
+  }
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float iw = 34.0f, ih = ImGui::GetTextLineHeight();
+  const bool decentralised = app.decentralised;
+  const bool single = decentralised && app.viewingNode >= 0;
+  const bool fg = app.sim.trackerParams().estimator == EstimatorKind::FactorGraph;
+
+  auto row = [&](const char* label, auto&& icon) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    icon(ImVec2(p.x + iw * 0.5f, p.y + ih * 0.5f));
+    ImGui::Dummy(ImVec2(iw, ih));
+    ImGui::SameLine();
+    ImGui::TextUnformatted(label);
+  };
+  auto cross = [&](ImVec2 c, ImU32 col) {
+    dl->AddLine(ImVec2(c.x - 3, c.y - 3), ImVec2(c.x + 3, c.y + 3), col, 1.5f);
+    dl->AddLine(ImVec2(c.x - 3, c.y + 3), ImVec2(c.x + 3, c.y - 3), col, 1.5f);
+  };
+  auto ellipse = [&](ImVec2 c, ImU32 col) {
+    ImVec2 e[17];
+    for (int i = 0; i < 17; ++i) {
+      const float th = 2.0f * (float)M_PI * i / 16.0f;
+      e[i] = ImVec2(c.x + 11.0f * std::cos(th), c.y + 5.0f * std::sin(th));
+    }
+    dl->AddPolyline(e, 17, col, ImDrawFlags_None, 1.0f);
+  };
+  auto dashed = [&](ImVec2 c, ImU32 col) {
+    drawDashedLine(dl, ImVec2(c.x - 14, c.y), ImVec2(c.x + 14, c.y), col, 1.2f, 4.0f, 3.0f);
+  };
+
+  const ImU32 truthCol = IM_COL32(80, 220, 120, 255), confCol = IM_COL32(255, 200, 60, 255);
+  const ImU32 fusedCol = IM_COL32(255, 100, 100, 255), ownCol = IM_COL32(90, 200, 255, 255);
+  const ImU32 graphCol = IM_COL32(90, 220, 255, 255), priorCol = IM_COL32(110, 230, 130, 255);
+  const ImU32 grey = IM_COL32(150, 150, 150, 200);
+
+  ImGui::SeparatorText("Map");
+  row("Sensor", [&](ImVec2 c) { dl->AddRectFilled(ImVec2(c.x - 5, c.y - 5), ImVec2(c.x + 5, c.y + 5), kSensorCol[0]); });
+  if (app.showFov)
+    row("Sensor FOV (top-down)", [&](ImVec2 c) {
+      dl->AddTriangleFilled(ImVec2(c.x - 12, c.y), ImVec2(c.x + 12, c.y - 6), ImVec2(c.x + 12, c.y + 6), withAlpha(kSensorCol[0], 60));
+      dl->AddTriangle(ImVec2(c.x - 12, c.y), ImVec2(c.x + 12, c.y - 6), ImVec2(c.x + 12, c.y + 6), withAlpha(kSensorCol[0], 160));
+    });
+  if (app.showTruth)
+    row("Truth target (size ~ altitude)", [&](ImVec2 c) { dl->AddCircleFilled(c, 4.0f, truthCol, 16); });
+  if (app.showMeas) {
+    row("Measurement (colour = sensor)", [&](ImVec2 c) { cross(c, kSensorCol[0]); });
+    if (app.debugClutter)
+      row("Clutter (ground truth)", [&](ImVec2 c) { cross(c, IM_COL32(170, 170, 170, 255)); });
+  }
+  if (app.showTrails) {
+    if (app.showTruth)
+      row("Truth trail", [&](ImVec2 c) { dl->AddLine(ImVec2(c.x - 14, c.y), ImVec2(c.x + 14, c.y), withAlpha(truthCol, 150), 1.2f); });
+    if (app.showTracks)
+      row("Track trail", [&](ImVec2 c) { dl->AddLine(ImVec2(c.x - 14, c.y), ImVec2(c.x + 14, c.y), withAlpha(confCol, 150), 1.2f); });
+  }
+  if (app.showTracks) {
+    row("Confirmed track + 5 s velocity lead", [&](ImVec2 c) {
+      dl->AddCircle(ImVec2(c.x - 4, c.y), 6.0f, confCol, 24, 1.5f);
+      dl->AddLine(ImVec2(c.x - 4, c.y), ImVec2(c.x + 12, c.y), confCol, 1.5f);
+    });
+    if (app.showTentative)
+      row("Tentative track", [&](ImVec2 c) { dl->AddCircle(c, 6.0f, grey, 24, 1.5f); });
+  }
+  if (app.showCov)
+    row("2-sigma position covariance", [&](ImVec2 c) { ellipse(c, withAlpha(confCol, 160)); });
+
+  if (decentralised && app.showTracks) {
+    ImGui::SeparatorText("Decentralised");
+    row("Fused track (own + claimed priors)", [&](ImVec2 c) {
+      dl->AddCircle(ImVec2(c.x - 4, c.y), 6.0f, fusedCol, 24, 1.5f);
+      dl->AddLine(ImVec2(c.x - 4, c.y), ImVec2(c.x + 12, c.y), fusedCol, 1.5f);
+    });
+    if (app.showComms)
+      row("Comm link", [&](ImVec2 c) { dashed(c, confCol); });
+    if (!single)
+      row("Fusion link (fused -> source track)", [&](ImVec2 c) { dashed(c, withAlpha(kSensorCol[0], 200)); });
+    if (single) {
+      row("Own-only track (TX# = sent posterior, L# = local)", [&](ImVec2 c) {
+        dl->AddRect(ImVec2(c.x - 6, c.y - 6), ImVec2(c.x + 6, c.y + 6), ownCol, 0.0f, 0, 1.5f);
+      });
+      row("Own-only -> fused estimate", [&](ImVec2 c) { dashed(c, withAlpha(ownCol, 200)); });
+      row("Received posterior R<node>.<id> (unclaimed)", [&](ImVec2 c) {
+        dl->AddCircle(c, 6.0f, IM_COL32(110, 220, 130, 200), 24, 1.0f);
+      });
+    }
+  }
+
+  if (fg && app.showGraph && (!decentralised || single)) {
+    ImGui::SeparatorText("Factor graph");
+    row("Window nodes + motion factors", [&](ImVec2 c) {
+      dl->AddLine(ImVec2(c.x - 12, c.y), ImVec2(c.x + 12, c.y), withAlpha(graphCol, 200), 1.5f);
+      dl->AddCircleFilled(ImVec2(c.x - 12, c.y), 2.5f, graphCol);
+      dl->AddCircleFilled(ImVec2(c.x + 12, c.y), 3.5f, graphCol);
+    });
+    row("Measurement factor", [&](ImVec2 c) {
+      dl->AddLine(ImVec2(c.x - 12, c.y + 4), ImVec2(c.x + 12, c.y - 4), withAlpha(graphCol, 70), 1.0f);
+      dl->AddCircleFilled(ImVec2(c.x + 12, c.y - 4), 2.0f, withAlpha(graphCol, 140));
+    });
+    row("Robustified measurement factor", [&](ImVec2 c) {
+      dl->AddLine(ImVec2(c.x - 12, c.y + 4), ImVec2(c.x + 12, c.y - 4), withAlpha(fusedCol, 70), 1.0f);
+      dl->AddCircleFilled(ImVec2(c.x + 12, c.y - 4), 2.0f, withAlpha(fusedCol, 140));
+    });
+    if (single)
+      row("Received prior (link to its mean, ring on node)", [&](ImVec2 c) {
+        drawDashedLine(dl, ImVec2(c.x - 12, c.y), ImVec2(c.x + 12, c.y), withAlpha(priorCol, 170), 1.0f, 3.0f, 3.0f);
+        dl->AddCircleFilled(ImVec2(c.x + 12, c.y), 3.0f, withAlpha(priorCol, 220));
+        dl->AddCircle(ImVec2(c.x - 12, c.y), 5.0f, withAlpha(priorCol, 220), 12, 1.2f);
+      });
+  }
+  ImGui::End();
+}
+
 // ---------------------------------------------------------------- UI panels
 static void drawControls(App& app) {
   ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
@@ -651,6 +777,7 @@ static void drawControls(App& app) {
     ImGui::Checkbox("covariance (2 sigma)", &app.showCov); ImGui::SameLine();
     ImGui::Checkbox("trails", &app.showTrails);
     ImGui::Checkbox("grey out clutter (uses ground truth)", &app.debugClutter);
+    ImGui::Checkbox("legend", &app.showLegend);
     ImGui::SliderFloat("measurement fade (s)", &app.measLife, 0.5f, 10.0f);
     float zoomLog = (float)std::log10(app.vp.zoom);
     if (ImGui::SliderFloat("zoom (log px/m)", &zoomLog, -3.0f, 1.0f))
@@ -990,7 +1117,12 @@ int main(int argc, char** argv) {
     drawScenarioUi(app, browser, quit);            // new; must precede the dockspace
     ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(),
                                 ImGuiDockNodeFlags_PassthruCentralNode);
+    const ImGuiID dockId = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(),
+                                                    ImGuiDockNodeFlags_PassthruCentralNode);
     app.vp.screen = {io.DisplaySize.x, io.DisplaySize.y};
+    ImVec2 legendAnchor(io.DisplaySize.x - 10.0f, 30.0f);   // fallback
+    if (const ImGuiDockNode* cn = ImGui::DockBuilderGetCentralNode(dockId))
+      legendAnchor = ImVec2(cn->Pos.x + cn->Size.x - 10.0f, cn->Pos.y + 10.0f);
 
     // Camera input (only when ImGui isn't using the mouse)
     if (!io.WantCaptureMouse) {
@@ -1017,6 +1149,7 @@ int main(int argc, char** argv) {
     drawControls(app);
     drawTelemetry(app);
     drawErrorPlot(app);
+    drawLegend(app, legendAnchor);
 
     ImGui::Render();
     glViewport(0, 0, (int)(io.DisplaySize.x * io.DisplayFramebufferScale.x),
