@@ -27,7 +27,7 @@ struct TrackerParams {
   // Candidates (a neighbour's confirmed track used as a cue for this node's own sensor)
   int prior_confirm_hits = 5;  // consecutive own-sensor hits before a candidate is promoted to a confirmed track
   int prior_reset_misses = 5;  // this many consecutive misses reset the hit counter (the candidate is NOT deleted)
-  // Estimator (centralised only; decentralised always uses the EKF)
+  // Estimator
   EstimatorKind estimator = EstimatorKind::EKF;
   int fg_window = 10;                          // sliding window length, in scans
   RobustKernel fg_kernel = RobustKernel::Huber;
