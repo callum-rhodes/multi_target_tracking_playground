@@ -1,6 +1,7 @@
 #pragma once
 #include <variant>
 #include "tracking/ExtendedKalmanFilter.hpp"
+#include "tracking/InfoForm.hpp"
 #include "tracking/FactorGraphEstimator.hpp"
 
 namespace sfsim {
@@ -24,6 +25,16 @@ class Estimator {
     return std::visit([&](const auto& e) { return e.gateDistance(m, s); }, impl_);
   }
   void update(const Measurement& m, const Sensor& s) { std::visit([&](auto& e) { e.update(m, s); }, impl_); }
+
+  // Own-evidence posterior (t, x, L) for sharing. Factor graph: newest node + final pivot, no inversion.
+  // EKF: x, and P inverted once, at `now`.
+  void exportPosterior(double now, double& t, Vec6& xo, Mat6& Lo) {
+    if (auto* g = std::get_if<FactorGraphEstimator>(&impl_))
+      if (g->exportPosterior(t, xo, Lo)) return;
+    t = now;
+    xo = x();
+    Lo = info::invSym(P());
+  }
 
   const FactorGraphEstimator* graph() const { return std::get_if<FactorGraphEstimator>(&impl_); }
 

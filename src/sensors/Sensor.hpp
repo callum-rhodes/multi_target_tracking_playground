@@ -28,8 +28,6 @@ class Sensor {
 
   const SensorConfig& config() const { return cfg_; }
   SensorConfig& config() { return cfg_; }
-  // Call after changing config().measType through the mutable reference.
-  void syncModel() { if (model_.type() != cfg_.measType) model_ = MeasurementModel(cfg_.measType); }
 
   const MeasurementModel& model() const { return model_; }
 

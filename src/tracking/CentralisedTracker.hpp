@@ -31,12 +31,28 @@ class CentralisedTracker : public IFusion {
   // an earlier phase claimed everything, which is not the same as "no scan".
   void beginScan(double t, TrackerId t_id, bool scanned);
 
+  // Assign each prior to at most one Confirmed track, most informative prior first (track-to-track
+  // Mahalanobis gating, tight gate to claim / loose gate to release). One prior per origin node per track.
+  // Also caches each track's claimed-prior information, which the measurement gates use.
+  void assignPriors(std::vector<trackPrior>& priors);
+
+  // Confirmed tracks as (own-only estimate + claimed priors, information add). Status Fused if any claim.
+  std::vector<Track> fusedView(const std::vector<trackPrior>& priors) const;
+
+  // Factor-graph tracks, once per scan: re-solve a copy of the own-only window with the claimed priors
+  // inserted at their stamps. EKF tracks need nothing here (fusedView does the information add).
+  void refreshFused(const std::vector<trackPrior>& priors);
+
+  // Own-only posteriors (stamp, x, L) of the Confirmed tracks, for the broadcast posterior menu.
+  std::vector<PosteriorEntry> ownPosteriors(TrackerId node, int ttl);
+
   // Greedy NN between the offered measurements and the tracks that are Confirmed right now.
   std::vector<Measurement> associateConfirmed(const std::vector<Sensor>& sensors, std::vector<Measurement> ms);
 
   // Test the offered measurements against waiting priors (neighbour cues). A candidate that
-  // collects enough hits is promoted into the pool as a Confirmed track. Updates the
-  // priors' hit/miss counters in place; does not add or remove priors.
+  // Offer the measurements to UNCLAIMED priors (neighbour cues). Each matched measurement is stored
+  // against the prior; after prior_confirm_hits of them it spawns an own-only Confirmed track.
+  // Updates the priors' counters / stored measurements in place; does not add or remove priors.
   std::vector<Measurement> associatePriors(const std::vector<Sensor>& sensors, std::vector<Measurement> ms,
                                                std::vector<trackPrior>& priors);
 
@@ -55,6 +71,21 @@ class CentralisedTracker : public IFusion {
     Track trackInfo;
     Estimator kf;  // EKF or sliding-window factor graph, per TrackerParams::estimator
     uint64_t sensors_used = 0;  // bit k set = sensor k already updated this track in the current scan
+    // Claimed priors, aged to the scan time and summed in information form (rebuilt by assignPriors).
+    bool has_prior = false;
+    Mat6 prior_L = Mat6::Zero();
+    Vec6 prior_eta = Vec6::Zero();
+    // Factor graph: cached fused solve (valid at ft), refreshed once per scan by refreshFused.
+    bool has_fused = false;
+    Vec6 fx = Vec6::Zero();
+    Mat6 fP = Mat6::Identity();
+    double ft = 0;
+    FactorGraphEstimator::FusedWindow fwin;   // the fused window as plain data (GUI)
+    // Own-only posterior shared with other nodes, valid at tx_t; refreshed once per scan by refreshFused.
+    bool has_tx = false;
+    double tx_t = 0;
+    Vec6 tx_x = Vec6::Zero();
+    Mat6 tx_P = Mat6::Identity();
   };
 
   // Shared greedy-NN loop for the two track-based phases. Eligibility (confirmed vs tentative) is
@@ -62,8 +93,11 @@ class CentralisedTracker : public IFusion {
   // measurements from other sensors in the same scan, as the old single loop did.
   std::vector<Measurement> associate(const std::vector<Sensor>& sensors, std::vector<Measurement> ms, bool confirmed);
 
-  // Build a confirmed local track from a candidate's aged estimate and the measurement that promoted it.
-  void promote(trackPrior& c, const EKF& aged, const Measurement& m, const Sensor& s);
+  // Squared Mahalanobis gate distance against the track's fused view (own estimate + claimed priors).
+  double gate(const Internal& tr, const Measurement& m, const Sensor& s) const;
+
+  // Spawn an OWN-ONLY Confirmed track from a prior that gathered enough own measurements.
+  void promote(trackPrior& c, const std::vector<Sensor>& sensors);
 
   const TrackerParams& params_;
   std::vector<Internal> pool_;

@@ -30,6 +30,19 @@ class FactorGraphEstimator {
     bool robust = false;      // whether the factor has been robustified
     float robust_thresh = 0.5; // less than this weight is classed as robustified
   };
+  struct PriorFactor {                      // a shared prior: energy 0.5 (x_node - x)' L (x_node - x)
+    double t = 0;
+    Vec6 x = Vec6::Zero();
+    Mat6 L = Mat6::Zero();
+    uint32_t origin_node = 0, origin_id = 0;   // (GUI tag) which neighbour track this prior came from
+  };
+  struct FusedWindow {                      // a window as plain data (GUI overlay)
+    struct Meas { uint32_t node = 0; Vec3 world = Vec3::Zero(); bool robust = false; };
+    struct Prior { uint32_t node = 0; Vec3 pos = Vec3::Zero(); uint32_t origin_node = 0, origin_id = 0; };
+    std::vector<Vec3> node_pos;
+    std::vector<Meas> meas;
+    std::vector<Prior> priors;
+  };
   struct Node {
     double t = 0;
     Vec6 x = Vec6::Zero();                 // current linearisation point / estimate
@@ -38,6 +51,7 @@ class FactorGraphEstimator {
     Mat6 FtW = Mat6::Zero();               // F_in' W_in    (static: set when the node is created)
     Mat6 FtWF = Mat6::Zero();              // F_in' W_in F_in
     std::vector<MeasFactor> meas;
+    std::vector<PriorFactor> priors;       // fused-view copies only; always empty in the own-only graph
     // Cached measurement contribution, linearised at x_lin: H = sum J'WJ, b = sum J'W r (at x_lin).
     // At another x near x_lin the gradient is b - H (x - x_lin) (Gauss-Newton consistent).
     Mat6 Hm = Mat6::Zero();
@@ -56,6 +70,15 @@ class FactorGraphEstimator {
   void update(const Measurement& m, const Sensor& sensor);
   void finalizeScan();   // full window solve if anything was added since the last one
 
+  // Own-evidence posterior of the newest node for sharing: (t, x, L), L = the final pivot of the
+  // window solve (its marginal information, no inversion). False if there is no solved node.
+  bool exportPosterior(double& t, Vec6& x, Mat6& L);
+  // Fused view: solve a COPY of the window with the priors inserted at their stamps, then predict to `now`.
+  // This graph is untouched. False if no prior could be inserted (e.g. all older than the window front).
+  // If `win` is given it receives the solved copy's nodes and factors.
+  bool fuse(const std::vector<PriorFactor>& priors, double now, Vec6& x, Mat6& P, FusedWindow* win = nullptr) const;
+  FusedWindow snapshotWindow() const;   // this (own-only) graph as plain data
+
   const std::deque<Node>& window() const { return nodes_; }
 
  private:
@@ -64,6 +87,7 @@ class FactorGraphEstimator {
   void refreshCache(Node& n) const;   // rebuild n's measurement block if stale or moved past the threshold
   void assemble();                    // fill D_, U_, b_ (block-tridiagonal Hessian and gradient)
   void solve();
+  bool insertPrior(const PriorFactor& p);   // fused-view copies only
   void marginaliseOldest();
 
   const TrackerParams* tp_;       // lives in Simulation (heap), read live so GUI edits apply

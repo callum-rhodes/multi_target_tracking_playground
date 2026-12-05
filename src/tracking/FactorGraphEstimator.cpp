@@ -180,6 +180,10 @@ void FactorGraphEstimator::assemble() {
     refreshCache(n);
     D_[k] = n.Hm;
     b_[k] = n.bm - n.Hm * (n.x - n.x_lin);
+    for (const PriorFactor& pf : n.priors) {   // fused-view copies only
+      D_[k] += pf.L;
+      b_[k] += pf.L * (pf.x - n.x);
+    }
   }
   D_[0] += prior_L_;
   b_[0] += prior_eta_ - prior_L_ * (nodes_[0].x - prior_x_);
@@ -252,6 +256,96 @@ void FactorGraphEstimator::solve() {
   // P comes from the last sweep (linearisation point of the final iteration): no extra build/solve.
   P = sym(ldl_[K - 1].solve(Mat6::Identity()));
   x = nodes_.back().x;
+}
+
+// ---------------------------------------------------------------- sharing
+bool FactorGraphEstimator::exportPosterior(double& t, Vec6& xo, Mat6& Lo) {
+  finalizeScan();
+  if (nodes_.empty() || Dp_.size() != nodes_.size()) return false;
+  t = nodes_.back().t;
+  xo = nodes_.back().x;
+  Lo = Dp_.back();
+  return true;
+}
+
+// Attach a prior at the node within fg_node_snap_s of its stamp, else create a node at the stamp:
+// between two nodes by splitting their motion factor (F and Q compose exactly), or after the newest
+// node by a forward motion factor. Older than the window front: cannot be represented, dropped.
+bool FactorGraphEstimator::insertPrior(const PriorFactor& p) {
+  if (nodes_.empty()) return false;
+  const double tol = tp_->fg_node_snap_s;
+  if (p.t < nodes_.front().t - tol) return false;
+
+  size_t snapTo = nodes_.size();
+  double bd = tol;
+  for (size_t k = 0; k < nodes_.size(); ++k) {
+    const double d = std::abs(nodes_[k].t - p.t);
+    if (d <= bd) { bd = d; snapTo = k; }
+  }
+  if (snapTo < nodes_.size()) { nodes_[snapTo].priors.push_back(p); return true; }
+
+  Node m;
+  m.t = p.t;
+  Mat6 Q;
+  if (p.t > nodes_.back().t) {                  // newer than every node: forward motion factor
+    const Node& a = nodes_.back();
+    motionModel(p.t - a.t, psd_, m.F_in, Q);
+    m.x = m.F_in * a.x;
+    m.W_in = information(Q);
+    m.FtW = m.F_in.transpose() * m.W_in;
+    m.FtWF = m.FtW * m.F_in;
+    m.priors.push_back(p);
+    nodes_.push_back(std::move(m));
+    return true;
+  }
+  size_t c = 1;                                  // first node after p.t (p.t is past the front, before the back)
+  while (nodes_[c].t < p.t) ++c;
+  Node& a = nodes_[c - 1];
+  Node& cn = nodes_[c];
+  motionModel(p.t - a.t, psd_, m.F_in, Q);       // a -> m
+  m.x = m.F_in * a.x;
+  m.W_in = information(Q);
+  m.FtW = m.F_in.transpose() * m.W_in;
+  m.FtWF = m.FtW * m.F_in;
+  motionModel(cn.t - p.t, psd_, cn.F_in, Q);     // m -> c replaces a -> c
+  cn.W_in = information(Q);
+  cn.FtW = cn.F_in.transpose() * cn.W_in;
+  cn.FtWF = cn.FtW * cn.F_in;
+  m.priors.push_back(p);
+  nodes_.insert(nodes_.begin() + static_cast<std::ptrdiff_t>(c), std::move(m));   // invalidates a, cn
+  return true;
+}
+
+bool FactorGraphEstimator::fuse(const std::vector<PriorFactor>& priors, double now, Vec6& xo, Mat6& Po,
+                                FusedWindow* win) const {
+  FactorGraphEstimator f = *this;               // priors live only in this copy
+  bool any = false;
+  for (const PriorFactor& p : priors) any = f.insertPrior(p) || any;
+  if (!any) return false;
+  f.solve();
+  if (win) *win = f.snapshotWindow();
+  xo = f.nodes_.back().x;
+  Po = f.P;
+  const double dt = now - f.nodes_.back().t;
+  if (dt > 0.0) {                               // the newest node may be older than `now`
+    Mat6 F, Q;
+    motionModel(dt, psd_, F, Q);
+    xo = F * xo;
+    Po = F * Po * F.transpose() + Q;
+  }
+  return true;
+}
+
+FactorGraphEstimator::FusedWindow FactorGraphEstimator::snapshotWindow() const {
+  FusedWindow w;
+  for (size_t k = 0; k < nodes_.size(); ++k) {
+    const Node& n = nodes_[k];
+    const uint32_t id = static_cast<uint32_t>(k);
+    w.node_pos.push_back(Vec3(n.x.head<3>()));
+    for (const MeasFactor& m : n.meas) w.meas.push_back({id, m.world, m.robust});
+    for (const PriorFactor& p : n.priors) w.priors.push_back({id, Vec3(p.x.head<3>()), p.origin_node, p.origin_id});
+  }
+  return w;
 }
 
 // Eliminate node 0 by Schur complement. Only the factors touching it are used: the prior,

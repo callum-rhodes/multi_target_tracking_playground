@@ -32,7 +32,7 @@ struct Packet {
   SensorId from = 0, to = 0;
   double stamp = 0;        // time the tracks are valid at
   double deliver_at = 0;
-  std::vector<Track> tracks;
+  std::vector<PosteriorEntry> sharedPosteriors;   // origin-keyed posteriors: own + relayed
 };
 
 // Simulated comms graph: send() now, deliver() returns what has arrived by t.
