@@ -178,7 +178,7 @@ targets:
 | `sim` | `dt` (0.1 s), `seed` (1) |
 | `fusion` | `centralised` (default) or `decentralised` |
 | `comms` | `enabled` (true), `latency_s` (0.1), `drop_prob` (0.05), `period_s` (0.5), `range_m` (10000) |
-| `tracker` | `q_accel` (1.6), `gate_chi2` (11.34), `confirm_hits` (10), `delete_misses` (10), `delete_misses_tentative` (2), `init_vel_sigma` (100), `stale_after_s` (3), `track_gate_chi2` (16.81), `prior_confirm_hits` (5), `prior_reset_misses` (5) |
+| `tracker` | `q_accel` (1.6), `gate_chi2` (11.34), `confirm_hits` (10), `delete_misses` (10), `delete_misses_tentative` (2), `init_vel_sigma` (100), `stale_after_s` (3), `prior_confirm_hits` (5), `prior_reset_misses` (5) |
 | `sensors[]` | `type` and `position` and `sigma` are **required**. Optional: `enabled` (true), `yaw_deg`/`pitch_deg`/`roll_deg` (0), `fov_half_angle_deg` (about 28.6), `min_range` (1), `max_range` (10000), `update_rate_hz` (5), `bias` (0), `p_detect` (0.9), `clutter_rate` (5 per scan) |
 | `targets[]` | `id` and `position` required. Optional: `velocity` (0), `birth_time` (0), `death_time` (never), `trajectory` (`constant_velocity`, or `coordinated_turn` with `turn_rate_deg_s`) |
 

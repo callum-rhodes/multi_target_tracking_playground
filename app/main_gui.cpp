@@ -721,13 +721,35 @@ static void drawControls(App& app) {
         cc.range_m = range;
       ImGui::EndDisabled();
 
-      ImGui::SeparatorText("Track-to-track association");
-
-      float gate = (float)tp.track_gate_chi2;
-      if (ImGui::SliderFloat("gate chi2 (6 dof)", &gate, 1.0f, 40.0f, "%.2f"))
-        tp.track_gate_chi2 = gate;
+      ImGui::SeparatorText("Posterior sharing");
+      auto sliderD = [](const char* label, double* v, double lo, double hi, const char* fmt, ImGuiSliderFlags fl = 0) {
+        return ImGui::SliderScalar(label, ImGuiDataType_Double, v, &lo, &hi, fmt, fl);
+      };
+      sliderD("info decay tau (s)", &tp.info_decay_tau_s, 0.5, 120.0, "%.1f", ImGuiSliderFlags_Logarithmic);
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Menu information is scaled by exp(-age/tau)");
+      ImGui::SliderInt("relay TTL (hops)", &tp.relay_ttl, 0, 5);
+      ImGui::SliderInt("relay top-K", &tp.relay_top_k, 0, 50);
+      sliderD("prior claim chi2 (6 dof)", &tp.prior_claim_chi2, 1.0, 40.0, "%.2f");
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("6 dof: 90%% = 10.64, 95%% = 12.59, 99%% = 16.81, 99.9%% = 22.46");
+      sliderD("prior release chi2 (6 dof)", &tp.prior_release_chi2, 1.0, 40.0, "%.2f");
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Should be >= claim chi2 (hysteresis)");
+      sliderD("prior seed pos sigma (m)", &tp.prior_seed_pos_sigma, 1.0, 1000.0, "%.1f", ImGuiSliderFlags_Logarithmic);
+      if (app.estimator == EstimatorKind::FactorGraph) {
+        sliderD("node snap (s)", &tp.fg_node_snap_s, 0.0, 2.0, "%.2f");
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("A prior within this of an existing node attaches to it, else a node is created");
+        sliderD("GN tolerance", &tp.fg_tol, 1e-8, 1e-1, "%.1e", ImGuiSliderFlags_Logarithmic);
+        if (tp.fg_relin_threshold.size() == 6) {
+          double pos = tp.fg_relin_threshold(0), vel = tp.fg_relin_threshold(3);
+          if (sliderD("relin threshold pos (m)", &pos, 0.0, 5.0, "%.3f")) tp.fg_relin_threshold.head<3>().setConstant(pos);
+          if (sliderD("relin threshold vel (m/s)", &vel, 0.0, 5.0, "%.3f")) tp.fg_relin_threshold.tail<3>().setConstant(vel);
+          if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("0 = always relinearise");
+        }
+      }
 
       ImGui::SeparatorText("View");
       ImGui::RadioButton("all local (unfused)", &app.viewingNode, -1);

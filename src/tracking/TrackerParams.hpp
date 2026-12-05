@@ -17,7 +17,6 @@ struct TrackerParams {
   double init_vel_sigma = 100.0;
   // Decentralised Params
   double stale_after_s = 3.0;    // forget a peer's packet after this long
-  double track_gate_chi2 = 16.81;  // 6 dof, 99%: track-to-track association
   // Posterior menu (information-form sharing)
   double info_decay_tau_s = 10.0;  // posterior menu information is scaled by exp(-age/tau), recomputed from the stored entry
   int relay_ttl = 1;               // hops an entry may be forwarded (0 = direct neighbours only)
